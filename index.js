@@ -94,7 +94,7 @@ function reconcile() {
 function redraw() {
     if (sheet.open && ['home', 'log', 'npc'].includes(tab)) render();
 }
-async function judge(at, auto = false) {
+async function judge(at, auto = false, manualDate = '') {
     const c = ctx(), m = c.chat[at], key = owner(c), person = uid();
     if (!key || !user_avatar || !m || m.is_user || m.is_system || !m.mes?.trim() || m.mes === '...') {
         if (!auto) tell('等角色回复后再推演。');
@@ -111,7 +111,11 @@ async function judge(at, auto = false) {
         return;
     }
     const s = read();
-    const plan = judgePlan(c.chat, at, s, targets(s), b?.prompts, b?.discover !== false);
+    if (manualDate && s.date) {
+        const days = (Date.parse(manualDate) - Date.parse(s.date)) / 86400000;
+        if (days < 0 || days > 3650) return tell('日期早于当前剧情或跨度超过 3650 天，请先在「推进时间」里校准日期。');
+    }
+    const plan = judgePlan(c.chat, at, s, targets(s), b?.prompts, b?.discover !== false, manualDate);
     if (plan.error) {
         notice = plan.error;
         lastError = {at, hash, message:notice};
@@ -142,7 +146,7 @@ async function judge(at, auto = false) {
             tell(notice);
             return;
         }
-        const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored });
+        const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored, manualDate });
         const source = { at, hash, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
         const row = rowFor(s, events, source);
         const archive = book(true);
@@ -379,9 +383,18 @@ function home(body, s, b) {
     }
     if (p.last) hero.append(txt(p.last));
     const clock = btn(s.date || '剧情第 ' + s.elapsed + ' 天', () => go('clock'));
-    const action = btn(busy ? '推演中…' : getApi() ? '推演最新一楼' : '配置独立接口', () => getApi() ? judge(ctx().chat.length - 1) : go('settings'), 'y-main');
+    const date = Object.assign(el('input'), { type:'date', max:'9999-12-31' });
+    const dateBox = el('details', 'y-edit', el('summary', '', '本楼日期（可选）'),
+        field('剧情日期',date),txt('留空按正文推演。首次填写只对齐日历，以后按日期差推进一次。'));
+    dateBox.id = 'yue-turn-date';
+    date.onchange = () => { dateBox.firstChild.textContent = date.value ? '本楼日期 · ' + date.value : '本楼日期（可选）'; };
+    const action = btn(busy ? '推演中…' : getApi() ? '推演最新一楼' : '配置独立接口', () => {
+        if (!getApi()) return go('settings');
+        if (date.reportValidity()) judge(ctx().chat.length - 1, false, date.value);
+    }, 'y-main');
     action.disabled = busy;
     body.append(line(clock, btn('推进时间', () => go('clock'))), tabs, hero,
+        getApi() && !busy ? dateBox : '',
         line(action, btn('手动记录', () => go('manual'))),
         txt(notice || (automatic(b) && getApi() ? '自动推演已开 · 每次新回复后读取本轮剧情' : '手动推演 · 仅使用月笺独立接口')),
         card(line(title('敏感带'), btn('＋ 记录', () => go('zone'))),
@@ -797,6 +810,11 @@ function drawBars() {
         } else if (running) head.append(el('span','','推演中…'));
         else if (missing) head.append(el('span','','未找到正文 · 已跳过'));
         else {
+            if (configured) head.append(btn('填日期', () => {
+                go('home',uid());
+                const d = sheet.querySelector('#yue-turn-date');
+                if (d) { d.open = true; d.scrollIntoView({block:'center'}); }
+            }));
             head.append(btn(getApi() ? '手动推演' : '配置独立接口', () => getApi() ? judge(at) : go('settings')));
             if (error) {
                 box.append(el('div','yue-change',error.message));

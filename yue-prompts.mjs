@@ -45,18 +45,20 @@ export function estimate(text) {
 function selectPeople(people, scene, cfg) {
     return people.filter(([,p],i)=>i === 0 || !cfg.sceneOnly || (p.name && scene.includes(p.name)));
 }
-export function judgePlan(chat, at, state, all, settings, discover) {
+export function judgePlan(chat, at, state, all, settings, discover, manualDate = '') {
     const cfg = {...PROMPT_DEFAULTS, ...settings};
     const current = contentOf(chat[at]);
     if (!current) return {error:'这楼没有完整的 <content> 正文，已跳过，没有发送请求。'};
     const messages = [{text:current}];
     const history = narrative(chat,at-1,Math.max(0,Math.min(19,cfg.depth-1)));
-    const system = [cfg.system.trim(), JUDGE_SYSTEM].filter(Boolean).join('\n');
+    const system = [cfg.system.trim(), JUDGE_SYSTEM,
+        manualDate && '本楼日期已手填，时间由月笺处理。不要返回 date 或 pass 事件。'
+    ].filter(Boolean).join('\n');
     const rules = cfg.rules.trim() || defaultRules(discover);
     let removed = 0;
     for (;;) {
         const people = selectPeople(all, [...history,current].join('\n'),cfg);
-        const prompt = promptFor(state,people,messages,discover,rules,history);
+        const prompt = promptFor(manualDate ? {date:manualDate} : state,people,messages,discover,rules,history);
         const cost = estimate(system)+estimate(prompt);
         const result = {system,prompt,people,messages,cost,removed,depth:history.length+1};
         if (cost <= cfg.judgeBudget) return result;

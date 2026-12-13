@@ -208,6 +208,8 @@ export function extract(text, people, options = {}) {
     try { data = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); } catch {}
     if (!Array.isArray(data?.events) || data.events.length > 50) throw Error('模型没返回有效的事件列表，未入账。可手动记录或重试。');
     const { ids, names, events: out } = discover(data, people, options);
+    // Advance existing profiles first. New NPCs start on the selected day.
+    if (options.manualDate) out.unshift({ type:'date', date:options.manualDate });
     const seen = new Set();
     function parentName(v) {
         const value = short(v, 40);
@@ -217,6 +219,7 @@ export function extract(text, people, options = {}) {
         return value;
     }
     for (const e of data.events) {
+        if (options.manualDate && (e?.type === 'date' || e?.type === 'pass')) continue;
         if (e?.type === 'pass' && Number.isInteger(e.days) && e.days >= 0 && e.days <= 3650) {
             if (e.days) out.push({ type: 'pass', days: e.days });
             continue;
