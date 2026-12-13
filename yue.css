@@ -71,3 +71,6 @@
 #yue-jian .y-options { display:flex; flex-wrap:wrap; gap:6px; max-height:255px; overflow:auto; padding:3px }
 #yue-jian .y-options > input { flex:1 0 100% }
 #yue-jian .y-options > .y-options { max-height:200px; width:100% }
+#yue-jian select { font:inherit; color:var(--ink); height:42px; background:var(--paper); width:100%; padding:6px 10px; border:1px solid var(--line); border-radius:12px }
+#yue-jian .y-cycle-fields:not([hidden]) { display:grid; gap:12px }
+#yue-jian .y-cycle-fields[hidden] { display:none }

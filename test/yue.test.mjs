@@ -65,3 +65,31 @@ test('Read catalog overrides, fallback values and stage-specific prompts', () =>
     s.people.u.day=1;
     assert.equal(extras(s, Object.entries(s.people),patches),'\n经期提示');
 });
+
+test('A male user can be the other parent of a newly discovered NPC in the same turn', () => {
+    const rows = [{events:[{type:'profile',id:'u',patch:{name:'宁王',sex:'男',cycle:false}}]}];
+    const s = replay(rows);
+    const events = extract(JSON.stringify({newPeople:[
+        {id:'N1',name:'兰嫔',sex:'女',day:14},{id:'N2',name:'李公子',sex:'男'},
+        {id:'N3',name:'青禾',sex:'未知'},{id:'N4',name:'编造',sex:'女'},
+    ],events:[{type:'risk',id:'N1',by:'P0',count:5},{type:'risk',id:'P0',by:'N1'},
+        {type:'zone',id:'N2',area:'肩'},{type:'pass',days:2},{type:'birth',id:'N1',name:'小宝'}]}),
+        Object.entries(s.people), {messages:[{name:'宁王',text:'兰嫔召见李公子和青禾。'}]});
+    rows.push(rowFor(s,events));
+    const after = replay(rows);
+    assert.deepEqual(Object.values(after.people).map(p=>p.name),['宁王','兰嫔']);
+    assert.equal(after.people.u.risk,0);
+    assert.equal(after.people.u.pregnancy,null);
+    assert.equal(Object.values(after.children)[0].parent,'宁王');
+    assert.equal(Object.values(after.children)[0].mother,'兰嫔');
+});
+test('Discovery skips removed NPCs, merges names and permits explicit fantasy settings',()=>{
+    const people=[['u',{name:'阿沐',cycle:false}]];
+    const messages=[{name:'阿沐',text:'阿梨、阿云、阿绫、阿风来了。'}];
+    const reply=JSON.stringify({newPeople:[
+        {id:'N1',name:'阿梨',sex:'女'}, {id:'N2',name:'阿梨',sex:'女'}, {id:'N3',name:'阿云',sex:'女',canCarry:false},
+        {id:'N4',name:'阿绫',sex:'女'}, {id:'N5',name:'阿风',sex:'男',canCarry:true}
+    ],events:[]});
+    assert.deepEqual(extract(reply,people,{messages,ignored:['阿绫']}).map(x=>x.patch.name),['阿梨','阿风']);
+    assert.deepEqual(extract(reply,people,{messages,discover:false}),[]);
+});

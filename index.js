@@ -7,6 +7,14 @@ const ctx = () => SillyTavern.getContext();
 const uid = () => 'u:' + user_avatar;
 const prefs = () => (ctx().extensionSettings[KEY] ??= { species: {} });
 const basis = () => prefs().profiles?.[uid()] || {};
+const bodySetting = () => prefs().bodies?.[uid()];
+function bodyPatch(person) {
+    const mode = bodySetting();
+    if (!mode || (person.sex === mode.sex && person.cycle === mode.cycle)) return {};
+    const patch = { sex: mode.sex, cycle: mode.cycle };
+    if (!mode.cycle) Object.assign(patch, { pregnancy: null, parent: '', last: '', candidates: [], risk: 0 });
+    return patch;
+}
 const species = () => prefs().species[uid()] || '人类';
 const tell = (s, type = 'info') => window.toastr?.[type](s, '月笺');
 function owner(c = ctx()) {
@@ -24,6 +32,7 @@ function book(create = false) {
 function read(b = book()) {
     const s = replay(b?.rows ?? []);
     const p = s.people[uid()] ??= { ...defaults(), ...basis() };
+    Object.assign(p, bodyPatch(p));
     p.traits = basis().traits || "";
     p.name = ctx().name1 || '我';
     p.species = species();
@@ -43,9 +52,10 @@ function persist() {
     Promise.resolve(ctx().saveMetadata()).catch(() => tell('聊天保存失败，请检查酒馆连接。', 'error'));
 }
 function ensureUser(b) {
-    if (!replay(b.rows).people[uid()]) b.rows.push(rowFor(read(b), [
-        { type: 'profile', id: uid(), patch: { ...basis(), name: ctx().name1 || '我' } }
-    ]));
+    const p = replay(b.rows).people[uid()];
+    const patch = p ? bodyPatch(p) : { ...basis(), ...bodyPatch(defaults()), name: ctx().name1 || '我' };
+    if (Object.keys(patch).length) b.rows.push(rowFor(read(b), [{ type: 'profile', id: uid(), patch }]));
+
 }
 function add(events, source = null) {
     const b = book(true);
@@ -105,7 +115,7 @@ async function judge(at, auto = false) {
     redraw();
     try {
         const raw = await c.generateRaw({
-            prompt: promptFor(s, people, messages), trimNames: false,
+            prompt: promptFor(s, people, messages, b?.discover !== false), trimNames: false,
             systemPrompt: '你是剧情事件提取器，只返回合法 JSON。'
         });
         if (guard !== generation || key !== owner() || person !== uid()) return;
@@ -114,7 +124,7 @@ async function judge(at, auto = false) {
             tell(notice);
             return;
         }
-        const events = extract(raw, people);
+        const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored });
         add(events, { at, hash });
         notice = '#' + at + ' · ' + (read().log.at(-1).notes.join(' / ') || '本轮没有变化');
         if (!auto && !sheet.open) tell(notice);
@@ -266,10 +276,25 @@ function patchesPicker(root, selected) {
     }), txt('按需勾选。经期和孕期提示词只在人设处于对应阶段时发送。'), slots);
 }
 
+function sexField(value, cycle) {
+    const x = el('select');
+    for (const [id, label] of [['', '未指定'], ['男', '男 / 雄性'], ['女', '女 / 雌性']]) x.add(new Option(label, id));
+    x.value = value || '';
+    x.onchange = () => {
+        if (x.value) cycle.checked = x.value === '女';
+        cycle.dispatchEvent(new Event('change'));
+    };
+    return x;
+}
 function bindPage(body) {
+    const current = read().people[uid()];
+    const track = check(current.cycle), sex = sexField(current.sex, track);
     let picked = basis();
     const x = input(species(), '默认人类', 24);
     body.append(form('绑定到这个人设', () => {
+        if (!track.checked && current.pregnancy !== null && !confirm('关闭后会结束本聊天中这个人设的孕期，已出生的孩子保留。继续吗？')) return;
+        if (sex.value || bodySetting() || track.checked !== current.cycle)
+            (prefs().bodies ??= {})[uid()] = { sex: sex.value, cycle: track.checked };
         prefs().species[uid()] = x.value.trim() || '人类';
         const data = picked.species === species() ? picked : {};
         (prefs().profiles ??= {})[uid()] = data;
@@ -277,13 +302,16 @@ function bindPage(body) {
         if (old && data.length && read(old).people[uid()].day <= data.length) {
             add([{type: 'profile', id: uid(), patch: {length:data.length, ovulation:data.ovulation, duration:data.duration, ...(data.due ? {due:data.due} : {})}}]);
         } else if (old && data.due) add([{type:'profile', id:uid(), patch:{ due:data.due }}]);
+        else if (old) { ensureUser(old); persist(); }
         ctx().saveSettingsDebounced();
         revision++;
         inject(); mount(); sheet.close();
         tell((ctx().name1 || '当前人设') + ' 已绑定 · ' + species(), 'success');
     }, title(ctx().name1 || '当前人设'), field('选择或输入种族', races(x)),
     picker(x, v => { picked = v; }),
-    txt('种族随这个 user 人设走。周期、敏感带、孩子和 NPC 留在各自的聊天里。')));
+    field('生理性别', sex), toggle(track, '记录本人的月经和受孕'),
+    txt('选男性默认关闭，可按设定另开。关闭后仍能记录敏感带，也能作为孩子的另一方。'),
+    txt('种族和生理设定跟随人设，进度、孩子和 NPC 按聊天分开保存。')));
 }
 function home(body, s, b) {
     const list = targets(s);
@@ -291,7 +319,7 @@ function home(body, s, b) {
     const p = s.people[who], first = who === uid();
     const tabs = el('div', 'y-scroll', ...list.map(([id, x]) => btn(x.name, () => go('home', id), id === who ? 'y-on' : '')));
     const hero = el('section', 'y-hero',
-        line(el('span', '', p.species), btn('调整档案', () => go('edit'))),
+        line(el('span', '', [p.species, p.sex].filter(Boolean).join(' · ')), btn('调整档案', () => go('edit'))),
         el('h2', '', status(p)));
     if (p.pregnancy !== null || p.cycle) {
         const meter = el('progress');
@@ -319,7 +347,7 @@ function home(body, s, b) {
             ...p.zones.map(z => line(el('div', 'y-fill', title(z.area + ' · ' + z.level + '/5'), txt([z.note, z.when].filter(Boolean).join(' · '))),
                 btn('编辑', () => zonePage(body, z)))),
             !p.zones.length ? txt('暂无记录。明确的触觉反应会在推演后记到这里。') : null),
-        first ? btn('人设种族 · ' + species(), () => go('bind')) : '');
+        first ? btn('人设种族与性别 · ' + species(), () => go('bind')) : '');
 }
 function editor(body, s) {
     const fresh = who === 'new', id = fresh ? 'n:' + newId() : who;
@@ -330,6 +358,7 @@ function editor(body, s) {
     let traits = { species: p.species, traits: p.traits };
     const ovu = num(p.ovulation, 3, 728);
     const on = check(p.cycle), len = num(p.length, 7, 730), dur = num(p.duration, 1, 14);
+    const sex = sexField(p.sex, on);
     const day = num(p.day, 1, 730), due = num(p.due, 1, 2000);
     const preg = num(p.pregnancy || 0, 0, 9999), parent = input(p.parent, '留空即待确认');
     const rates = p.rates.slice(0, 3).map(v => num(v, 0, 100));
@@ -339,30 +368,41 @@ function editor(body, s) {
         line(...rates.map((x, i) => field(['经期', '卵泡期', '排卵窗口'][i], x))),
         txt('排卵窗口包括排卵日及其前后各一天，结束后掷一次 1–100。点数不超过累计值即受孕。'));
     advanced.open = fresh;
+    const fields = el('div', 'y-cycle-fields',
+        line(field('当前周期第几天', day), field('孕期第几天 · 未孕填 0', preg)),
+        field('这一胎的另一方', choices(parent, [...p.candidates, ...targets(s).map(([, q]) => q.name).filter(n => n !== p.name)])),
+        txt('这里用于校准。时间流逝请用「推进时间」。'), advanced);
+    on.onchange = () => { fields.hidden = !on.checked; };
+    on.onchange();
     body.append(form('保存档案', () => {
         if (!me && (!name.value.trim() || targets(s).some(([k, q]) => k !== id && q.name === name.value.trim()))) return tell('请填一个不重复的名字。');
         const length = +len.value, duration = +dur.value;
-        if (duration >= +ovu.value - 1 || +ovu.value > length - 2 || +day.value > length) return tell('经期要在排卵窗口之前结束，排卵日后至少留两天，当前天数不能超过周期。');
+        if (on.checked && (duration >= +ovu.value - 1 || +ovu.value > length - 2 || +day.value > length)) return tell('经期要在排卵窗口之前结束，排卵日后至少留两天，当前天数不能超过周期。');
         const patch = { name: me ? p.name : name.value.trim() };
+        if (!on.checked && p.pregnancy !== null && !confirm('关闭后会结束当前孕期，已出生的孩子保留。继续吗？')) return;
+        if (!me) patch.sex = sex.value;
+        if (me && on.checked !== p.cycle) {
+            (prefs().bodies ??= {})[uid()] = { sex: p.sex, cycle: on.checked };
+            ctx().saveSettingsDebounced();
+        }
         if (!me) patch.species = race.value.trim() || '人类';
         if (!me) patch.traits = patch.species === traits.species ? traits.traits || '' : '';
         const changes = { ovulation:+ovu.value, cycle: on.checked, length, duration, day: +day.value, due: +due.value,
-            pregnancy: +preg.value || null, parent: +preg.value ? parent.value.trim() : '', rates: [...rates.map(x => +x.value), 0] };
+            pregnancy: on.checked && +preg.value || null, parent: on.checked && +preg.value ? parent.value.trim() : '', rates: [...rates.map(x => +x.value), 0] };
         for (const [k, v] of Object.entries(changes)) if (fresh || JSON.stringify(v) !== JSON.stringify(p[k])) patch[k] = v;
         if (changes.pregnancy !== p.pregnancy || !changes.cycle || (changes.day > changes.ovulation + 1 && p.risk))
             Object.assign(patch, { risk: 0, last: '', candidates: changes.pregnancy ? p.candidates : [] });
         who = id;
         saveAndGo([{ type: 'profile', id, patch }], me ? 'home' : 'npc');
     }, me ? title(p.name + ' · ' + p.species) : field('名字', name),
-        !me ? field('种族 · 可直接输入', races(race)) : txt('种族可在人设「更多」里修改。'),
+        !me ? field('种族 · 可直接输入', races(race)) : btn('人设种族与性别', () => go('bind')),
         !me ? picker(race, v => {
             traits = v;
             if (v.due) due.value = v.due;
             if (v.length) { len.value = v.length; ovu.value = v.ovulation; dur.value = v.duration; }
         }) : null,
-        toggle(on, '记录月经和受孕'), line(field('当前周期第几天', day), field('孕期第几天 · 未孕填 0', preg)),
-        field('这一胎的另一方', choices(parent, [...p.candidates, ...targets(s).map(([, q]) => q.name).filter(n => n !== p.name)])),
-        txt('这里用于校准。时间流逝请用「推进时间」，关闭周期会清空累计值。'), advanced));
+        me ? txt('周期开关跟随这个人设。') : field('生理性别', sex),
+        toggle(on, '记录月经和受孕'), fields));
 }
 function zonePage(body, z = {}) {
     tab = 'zone';
@@ -392,16 +432,17 @@ function manual(body, s) {
         field('有受孕可能的次数', count), txt('手动补漏。已推演入账的事件无需再填。')));
         body.append(btn('月经今天开始', () => saveAndGo([{ type: 'period', id: who }])));
     }
-    body.append(btn('记录敏感带', () => go('zone')), btn('调整孕期或周期', () => go('edit')));
+    body.append(btn('记录敏感带', () => go('zone')), btn(p.cycle ? '调整孕期或周期' : '调整档案', () => go('edit')));
 }
 function npcPage(body, s) {
     body.append(btn('＋ 新增 NPC', () => go('edit', 'new'), 'y-main'),
-        txt('仅当前聊天。直接填剧情中的名字，种族可以随时改。'));
+        txt(book()?.discover === false ? '本聊天只手动建档。' : '推演时自动记录新出场的具名女性和明确可孕的角色。男性默认跳过。'));
     for (const [id, p] of targets(s).slice(1)) body.append(card(
         line(title(p.name), btn(p.species + ' · 编辑', () => go('edit', id))),
         txt(status(p)), line(btn('查看记录', () => go('home', id)), btn('删除档案', () => {
             if (!confirm('删除当前聊天里这个 NPC 的档案和个人记录？孩子档案会保留。')) return;
             const b = book();
+            if (!(b.ignored ??= []).includes(p.name)) b.ignored.push(p.name);
             const births = b.rows.flatMap(r => r.events).filter(e => e.id === id && e.type === 'birth' && s.children[e.key]);
             for (const r of b.rows) r.events = r.events.filter(e => e.id !== id);
             for (const e of births) b.rows.push(rowFor(s, [{ type: 'child', key: e.key, child: s.children[e.key] }]));
@@ -461,17 +502,21 @@ function settingsPage(body, b) {
     const selected = new Map((b?.patches || []).map(m => [m.id,m]));
     const patches = el('div');
     patchesPicker(patches, selected);
+    const discover = check(b?.discover !== false);
     const auto = check(!!b?.auto), feedback = check(b?.inject ?? true);
     body.append(form('保存本聊天设置', () => {
         const x = book(true);
         x.patches = [...selected.values()];
         x.auto = auto.checked;
+        x.discover = discover.checked;
         if (!x.auto) { pending.clear(); clearTimeout(timer); }
         x.inject = feedback.checked;
         ensureUser(x);
         persist(); notice = ''; go('home', uid());
     }, toggle(auto, '每次角色回复后自动推演'),
     txt('每轮额外调用一次酒馆当前模型。只读本轮对话和跟踪名单，不用另填密钥。关闭后仍能手动推演。'),
+    toggle(discover, '推演时自动新增 NPC'),
+    txt('只为有名字、明确出场的女性或明确可孕者建档。没说周期日时，随机从第 6 至 28 天起算，可手动校准。删除后不会自动加回。'),
     toggle(feedback, '让正文跟随身体状态'),
     txt('从建档起，把种族、阶段和敏感部位发给写正文的模型。只发送手动公开的亲缘，不发概率或私人备注。'), patches),
     txt('种族默认人类，支持自定义。不同种族的周期参数可在个人档案里单独调整。'));
@@ -515,7 +560,7 @@ function mount() {
                 go('bind', uid());
             }, true);
         }
-        opt.textContent = '月笺 · 绑定种族（' + species() + '）';
+        opt.textContent = '月笺 · 种族与性别（' + species() + '）';
     }
     for (const [selector, id] of [['#extensionsMenu', 'yue-wand'], ['#extensions_settings2', 'yue-settings']]) {
         const box = document.querySelector(selector);
@@ -533,7 +578,7 @@ const on = (key, fn) => {
 on('APP_READY', reset);
 on('PERSONA_CHANGED', reset);
 on('PERSONA_RENAMED', reset);
-on('PERSONA_DELETED', ({ avatarId }) => { delete prefs().species['u:' + avatarId]; delete prefs().profiles?.['u:' + avatarId]; ctx().saveSettingsDebounced(); mount(); });
+on('PERSONA_DELETED', ({ avatarId }) => { delete prefs().species['u:' + avatarId]; delete prefs().profiles?.['u:' + avatarId]; delete prefs().bodies?.['u:' + avatarId]; ctx().saveSettingsDebounced(); mount(); });
 on('CHAT_CHANGED', reset);
 on('CHAT_RENAMED', ({oldFileName, newFileName}) => {
     const b = ctx().chatMetadata[KEY];
