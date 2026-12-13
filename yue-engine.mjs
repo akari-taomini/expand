@@ -64,19 +64,67 @@ function advance(state, days, notes, dice, seeds) {
         }
     }
 }
+const profileLabels = {
+    name:'姓名', species:'种族', sex:'生理性别', cycle:'周期追踪', day:'周期日',
+    length:'周期长度', duration:'经期长度', ovulation:'排卵日', due:'孕期长度',
+    pregnancy:'孕期', parent:'这一胎的另一方', births:'生产次数', quality:'卵子质量',
+    rates:'阶段基础率', risk:'累计受孕率', candidates:'候选名单', last:'上次判定',
+    babies:'胎儿资料', traits:'种族资料', litter:'胎数分档', implantRange:'着床区间',
+    implantDay:'着床间隔', litterType:'胎数', d5:'知情情况',
+};
+function comparable(key,v) {
+    if (key==='traits' || key==='d5' || key==='litterType') return v || '';
+    if (key==='implantDay') return v || 0;
+    return v ?? null;
+}
+// Compare each save against its own point in this chat, including old records.
+export function profileChanges(person,patch) {
+    if (!person) return patch;
+    return Object.fromEntries(Object.entries(patch).filter(([key,value])=>{
+        const a=comparable(key,person[key]), b=comparable(key,value);
+        return a!==b && (!Array.isArray(a) || JSON.stringify(a)!==JSON.stringify(b));
+    }));
+}
+function profileValue(key,v) {
+    if (key==='cycle') return v?'开启':'关闭';
+    if (key==='pregnancy' && !v) return '未孕';
+    if (['day','pregnancy','ovulation'].includes(key)) return '第 '+v+' 天';
+    if (['duration','length','due'].includes(key)) return v+' 天';
+    if (key==='quality') return '×'+v;
+    if (key==='risk') return v+'%';
+    if (key==='rates') return v.map(n=>n+'%').join(' / ');
+    return String(v ?? '') || '未指定';
+}
+function profileSummary(e,p,created,changes) {
+    if (created) return [e.id.startsWith('u:')?'人设建档':'新建 NPC',p.name,p.species,
+        p.cycle ? status(p) : '关闭周期追踪'].join(' · ');
+    const details = Object.keys(changes).map(key=>{
+        const label=profileLabels[key] || '档案资料';
+        if (['traits','babies','litter','implantRange','last','candidates'].includes(key)) return label+'已更新';
+        return label+' '+profileValue(key,p[key])+' → '+profileValue(key,changes[key]);
+    });
+    return details.length ? p.name+' · '+details.join('，') : '';
+}
 // Entries only contain changes and fixed dice. Replaying or reopening never rerolls.
 export function replay(entries) {
     const state = { elapsed: 1, date: '', people: Object.create(null), children: Object.create(null), log: [] };
     for (const row of entries) {
         const notes = [];
+        let createdProfile = false;
         for (const e of row.events) {
             if (e.type === 'profile') {
+                const created = !state.people[e.id];
                 const p = state.people[e.id] ??= defaults();
+                const changes = profileChanges(p,e.patch);
+                const summary = created ? '' : profileSummary(e,p,false,changes);
                 const was = p.pregnancy;
                 Object.assign(p, e.patch);
                 if (was !== null && p.pregnancy === null) clearPregnancy(p);
                 if (was === null && p.pregnancy !== null && !p.babies.length) pregnancyPlan(p,e.seed);
-                notes.push(e.discovered ? '新建 NPC · ' + p.name + ' · 起始周期第 ' + p.day + ' 天' : p.name + ' · 更新档案');
+                if (created) {
+                    createdProfile = true;
+                    notes.push(profileSummary(e,p,true,changes));
+                } else if (summary) notes.push(summary);
                 continue;
             }
             if (e.type === 'pass') {
@@ -148,7 +196,10 @@ export function replay(entries) {
                 note('剧情中月经开始，校准至第 1 天');
             }
         }
-        state.log.push({ row, notes, when: state.date || '第 ' + state.elapsed + ' 天' });
+        const profileOnly = !row.source && row.events.length>0 && row.events.every(e=>e.type==='profile');
+        const kind = profileOnly ? (createdProfile?'建档':'档案调整') : '手记';
+        state.log.push({ row, notes, kind, unchanged:profileOnly && !notes.length,
+            when: state.date || '剧情第 ' + state.elapsed + ' 天' });
     }
     return state;
 }

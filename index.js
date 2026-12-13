@@ -3,7 +3,7 @@ import { contentOf, judgeInput, extraTags, judgePlan, storyPlan, PROMPT_DEFAULTS
 import { listModels, normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
 import { bodycordModelProvider, localData, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
-import { newId, defaults, phase, status, rate, replay, rowFor, defaultRules, extract, STORY_RULES } from './yue-engine.mjs';
+import { newId, defaults, phase, status, rate, replay, rowFor, profileChanges, defaultRules, extract, STORY_RULES } from './yue-engine.mjs';
 
 const KEY = 'taoYueJian';
 const ctx = () => SillyTavern.getContext();
@@ -57,17 +57,33 @@ function persist() {
     inject();
     Promise.resolve(ctx().saveMetadata()).catch(() => tell('聊天保存失败，请检查酒馆连接。', 'error'));
 }
-function ensureUser(b) {
-    const p = replay(b.rows).people[uid()];
-    const patch = p ? bodyPatch(p) : { ...basis(), ...bodyPatch(defaults()), name: ctx().name1 || '我' };
-    if (Object.keys(patch).length) b.rows.push(rowFor(read(b), [{ type: 'profile', id: uid(), patch }]));
-
+function ensureUser(b, edits = {}) {
+    const state = replay(b.rows), id = uid(), p = state.people[id];
+    const patch = profileChanges(p, {
+        ...(p ? {} : basis()), ...bodyPatch(p || defaults()),
+        name:ctx().name1 || '我', species:species(), ...edits,
+    });
+    if (Object.keys(patch).length) b.rows.push(rowFor(state, [{type:'profile',id,patch}]));
 }
 function add(events, source = null) {
     const b = book(true);
-    ensureUser(b);
-    if (events.length || source) b.rows.push(rowFor(read(b), events, source));
+    const start = b.rows.length;
+    const single = !source && events.length===1 && events[0].type==='profile' ? events[0] : null;
+    if (single?.id===uid()) {
+        ensureUser(b,single.patch);
+    } else {
+        const state=read(b);
+        if (single) {
+            const patch=profileChanges(state.people[single.id],single.patch);
+            if (!Object.keys(patch).length) return false;
+            events=[{...single,patch}];
+        }
+        ensureUser(b);
+        if (events.length || source) b.rows.push(rowFor(state,events,source));
+    }
+    if (b.rows.length===start) return false;
     persist();
+    return true;
 }
 function fingerprint(c, end, contentOnly = true, tags) {
     const group = [];
@@ -115,12 +131,13 @@ async function judge(at, auto = false, manualDate = '', redo = false) {
     const hash = fingerprint(c, at,true,tags);
     if (auto && lastError?.at === at && lastError.hash === hash) return;
     const replace = b?.rows.find(r=>r.source?.at===at);
-    if (replace && (!redo || replace!==b.rows.at(-1))) {
+    if (replace && (!redo || replace!==replay(b.rows).log.findLast(item=>!item.unchanged)?.row)) {
         if (!auto) tell('这楼已经记过了。要重算可先在记录里撤回。');
         return;
     }
     if (redo && (!replace || !confirm('调用一次独立接口重新推演？成功后才替换本楼原记录。'))) return;
-    const s = replace ? read({...b,rows:b.rows.slice(0,-1)}) : read();
+    const replaceAt = replace ? b.rows.indexOf(replace) : -1;
+    const s = replace ? read({...b,rows:b.rows.slice(0,replaceAt)}) : read();
     if (manualDate && s.date) {
         const days = (Date.parse(manualDate) - Date.parse(s.date)) / 86400000;
         if (days < 0 || days > 3650) return tell('日期早于当前剧情或跨度超过 3650 天，请先在「推进时间」里校准日期。');
@@ -157,17 +174,18 @@ async function judge(at, auto = false, manualDate = '', redo = false) {
             return;
         }
         const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored, manualDate });
-        const source = { at, hash, tags, manualDate, person, identity:{name:s.people[person].name,species:s.people[person].species}, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
+        const source = { at, hash, tags, manualDate, rollingRaw:true, person, identity:{name:s.people[person].name,species:s.people[person].species}, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
         const row = rowFor(s, events, source);
         const archive = book(true);
-        if (replace && archive.rows.at(-1)!==replace) return;
-        const staged = {...archive,rows:replace ? archive.rows.slice(0,-1) : archive.rows.slice()};
+        if (replace && archive.rows[replaceAt]!==replace) return;
+        const staged = {...archive,rows:replace ? archive.rows.slice(0,replaceAt) : archive.rows.slice()};
         ensureUser(staged);
         staged.rows.push(row);
         const next = read(staged);
         const me = next.people[person];
         source.summary = [me.name, me.cycle || me.pregnancy !== null ? status(me) : me.species,
             me.risk ? '累计 ' + me.risk + '%' : '', me.zones.length ? '敏感带 ' + me.zones.length + ' 处' : ''].filter(Boolean).join(' · ');
+        trimResponses(staged);
         archive.rows = staged.rows;
         persist();
         notice = '#' + at + ' · ' + (read().log.at(-1).notes.join(' / ') || '本轮没有变化');
@@ -269,8 +287,9 @@ function go(next, id) {
     sheet.querySelector('.y-body').scrollTop = 0;
 }
 function saveAndGo(events, next = 'home') {
-    add(events);
-    notice = read().log.at(-1)?.notes.join(' / ') || '';
+    const saved=add(events);
+    notice = saved ? read().log.at(-1)?.notes.join(' / ') || '' : '档案没有变化。';
+    if (!saved && next!=='home') tell(notice);
     go(next);
 }
 function picker(input, apply) {
@@ -585,22 +604,94 @@ function childPage(body, s) {
         if (confirm('移除这个孩子的档案？')) saveAndGo([{ type: 'removeChild', key: who }], 'kids');
     }) : null));
 }
-function logs(body, s) {
-    const rows = s.log.slice().reverse();
-    if (!rows.length) body.append(txt('记录还空着。推演和手动操作都会显示在这里。'));
-    for (const { row, notes, when } of rows.slice(0, 80)) {
-        const item = card(line(title(row.source ? '推演 · #' + row.source.at : '手记'), el('small', '', when)),
-            ...notes.map(txt));
-        if (row.source) item.append(snapshotPanel(book(),{row,when}));
-        if (row.source?.raw) item.append(rawDetails(row.source.raw));
-        if (!notes.length) item.append(txt('没有变化'));
-        if (row === rows[0].row) item.append(btn('撤回这条', () => {
-            const b = book();
-            if (b?.rows.at(-1) !== row) return;
-            b.rows.pop(); notice = '已撤回。'; persist(); go('log');
-        }));
-        body.append(item);
+// Expire only the verbose response, never the events needed for replay.
+// Responses saved before this policy are preserved unless explicitly included.
+function trimResponses(b, includeLegacy=false) {
+    const limit=b.rawLimit ?? 10;
+    if (limit<0) return;
+    let kept=0;
+    for (let i=b.rows.length-1;i>=0;i--) {
+        const src=b.rows[i].source;
+        if (!src?.raw || (!includeLegacy && !src.rollingRaw)) continue;
+        if (kept++>=limit) delete src.raw;
+        else if (includeLegacy) src.rollingRaw=true;
     }
+}
+function logOptions(b) {
+    const limit=el('select');
+    for (const [n,label] of [[10,'最近 10 次'],[3,'最近 3 次'],[30,'最近 30 次'],[0,'不保留原文'],[-1,'全部保留']])
+        limit.add(new Option(label,String(n)));
+    limit.value=String(b?.rawLimit ?? 10);
+    const legacy=b?.rows.filter(r=>r.source?.raw && !r.source.rollingRaw).length || 0;
+    const include=check(false);
+    return el('details','y-edit',el('summary','','原始输出保存设置'),
+        field('本聊天的推演原文',limit),
+        txt('仅影响「查看原始输出」。状态、日期、身世和撤回记录都会保留。'),
+        legacy ? toggle(include,'同时整理旧版留下的 '+legacy+' 份原文') : null,
+        btn('保存原文设置',()=>{
+            if (busy || book()!==b) return tell('请等推演结束后再设置。');
+            const n=Number(limit.value);
+            const target=book(true);
+            const count=target.rows.filter(r=>r.source?.raw && (include.checked || r.source.rollingRaw)).length;
+            if (n>=0 && count>n && !confirm('将清除较早的 '+(count-n)+' 份原始输出，清除后无法恢复。保留推演结果和状态记录。继续吗？')) return;
+            target.rawLimit=n;
+            trimResponses(target,include.checked);
+            persist(); go('log'); tell('原文设置已保存。');
+        }));
+}
+function logs(body,s) {
+    const b=book();
+    const rows=s.log.filter(entry=>!entry.unchanged).reverse();
+    if (!rows.length) { body.append(txt('记录还空着。推演和手动操作都会显示在这里。'),logOptions(b)); return; }
+    const latest=rows[0];
+    const caption=({row,kind})=>row.source?'推演 · #'+row.source.at:kind;
+    function contents(entry) {
+        const {row,notes,when}=entry;
+        const parts=notes.length ? notes.map(txt) : [txt('没有变化')];
+        if (row.source) parts.push(snapshotPanel(b,{row,when}));
+        if (row.source?.raw) parts.push(rawDetails(row.source.raw));
+        return parts;
+    }
+    body.append(card(line(title(caption(latest)),el('small','',latest.when)),
+        ...contents(latest),btn('撤回这条',()=>{
+            if (book()!==b || b.rows.length!==s.log.length || b.rows.some((r,i)=>r!==s.log[i].row)) return;
+            // Discard trailing legacy no-ops along with the edit they repeated.
+            b.rows.splice(b.rows.indexOf(latest.row)); notice='已撤回。'; persist(); go('log');
+        })));
+    const previous=rows.slice(1);
+    if (previous.length) {
+        const host=el('div','y-log-list');
+        const size=10;
+        function page(start) {
+            host.replaceChildren();
+            const chunk=previous.slice(start,start+size);
+            let day,group;
+            for (const entry of chunk) {
+                if (day!==entry.when) {
+                    day=entry.when;
+                    group=el('section','y-log-day',el('strong','',day));
+                    host.append(group);
+                }
+                const preview=entry.notes[0] || '没有变化';
+                const detail=el('details','y-log-entry',
+                    el('summary','',el('span','',caption(entry)),el('span','',preview)));
+                detail.ontoggle=()=>{
+                    if (detail.open && detail.childElementCount===1) detail.append(...contents(entry));
+                };
+                group.append(detail);
+            }
+            if (previous.length>size) {
+                const newer=btn('较新',()=>page(start-size)),older=btn('较早',()=>page(start+size));
+                newer.disabled=start===0;
+                older.disabled=start+size>=previous.length;
+                host.append(line(newer,el('small','',1+start/size+' / '+Math.ceil(previous.length/size)),older));
+            }
+        }
+        const fold=el('details','y-edit y-log-history',el('summary','','更早记录 · '+previous.length+' 条'),host);
+        fold.ontoggle=()=>{ if (fold.open && !host.childElementCount) page(0); };
+        body.append(fold);
+    }
+    body.append(logOptions(b));
 }
 function automatic(b = book()) { return b?.auto === true && b?.judgeVersion === 2; }
 function getApi() {
@@ -878,7 +969,9 @@ function drawBars() {
     if (!chat) return;
     const b=book(), c=ctx(), enabled=owner(c) && b?.bars!==false;
     const history = new Map();
+    let latestEntry;
     if (enabled && b) for (const item of replay(b.rows).log) {
+        if (!item.unchanged) latestEntry=item.row;
         if (item.row.source) history.set(item.row.source.at,item);
     }
     const floors = [...history.keys()].sort((a,b)=>a-b);
@@ -914,7 +1007,7 @@ function drawBars() {
         const head=el('div','yue-head',btn('☾  月笺',()=>go('home',uid())),toggleFloor,el('i'));
         box.append(head);
         if (running || queued) head.append(btn(running?'停止推演':'取消排队',()=>cancelFloor(at)));
-        else if (canRun && (!item || item.row===b?.rows.at(-1))) {
+        else if (canRun && (!item || item.row===latestEntry)) {
             if (configured && latest && !item) head.append(btn('填日期',()=>{
                 go('home',uid());
                 const d=sheet.querySelector('#yue-turn-date');

@@ -140,3 +140,13 @@
 }
 :is(#chat .yue-strip,#yue-jian) .yue-values :is(dt,dd) { margin:0; padding:0; font:inherit; white-space:pre-line; overflow-wrap:anywhere }
 :is(#chat .yue-strip,#yue-jian) .yue-values dt { opacity:.7 }
+
+#yue-jian .y-log-history { border-block:1px solid var(--line); padding:6px 0 }
+#yue-jian .y-log-day { margin:12px 0; padding:10px 12px; border-radius:14px; background:var(--paper) }
+#yue-jian .y-log-day > strong { color:var(--soft); font-size:13px }
+#yue-jian .y-log-entry { margin:0; border-bottom:1px solid var(--line) }
+#yue-jian .y-log-entry:last-child { border-bottom:0 }
+#yue-jian .y-log-entry > summary { display:flex; align-items:center; gap:8px; margin:0; padding:11px 0; font-size:14px }
+#yue-jian .y-log-entry > summary::before { content:'▸' }
+#yue-jian .y-log-entry[open] > summary::before { content:'▾' }
+#yue-jian .y-log-entry > summary span:last-child { flex:1; color:var(--soft); font-weight:400; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
