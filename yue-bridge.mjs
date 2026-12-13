@@ -121,3 +121,19 @@ export async function saveArchive(pack, headers, id) {
     if (JSON.stringify(verified) !== text) throw Error('资料校验失败，请先保留 Bodycord。');
     return path;
 }
+
+// Only reuse an already enabled local extension. Loading a disabled extension's
+// settings graph would run its initialization code and migrations.
+export async function bodycordModelProvider() {
+    const entry = new URL('../SillyTavern-Bodycord/index.js', import.meta.url);
+    const enabled = [...document.scripts].some(script => {
+        if (!script.src || script.type !== 'module') return false;
+        const src = new URL(script.src);
+        return src.origin === entry.origin && src.pathname === entry.pathname;
+    });
+    if (!enabled) return null;
+    try {
+        const api = await import('../SillyTavern-Bodycord/src/api.js');
+        return typeof api.listModels === 'function' ? api : null;
+    } catch { return null; }
+}

@@ -139,3 +139,33 @@ test('Native extension settings survive reload without browser storage', () => {
     assert.deepEqual(reloaded,{species:{hero:'人类'}});
     assert.equal(readConnection(reloaded),null);
 });
+
+import { listModels } from '../yue-api.mjs';
+test('Bodycord listModels receives the unsaved endpoint, independent key and no active profile', async () => {
+    const items = await listModels({url:'https://example.invalid/v1/', key:'test'}, {}, {
+        async listModels(draft) {
+            assert.equal(draft.baseUrl, 'https://example.invalid/v1');
+            assert.equal(draft.apiKey, 'test');
+            return {ok:true, models:['two','one','one']};
+        },
+    });
+    assert.deepEqual(items,['one','two']);
+});
+test('Standalone list uses status for blocked direct access and never sends a generation', async t => {
+    const get = t.mock.method(globalThis,'fetch',async (path, options)=>{
+        if (path==='https://example.invalid/v1/models') throw new TypeError('Failed to fetch');
+        assert.equal(path,'/api/backends/chat-completions/status');
+        const body=JSON.parse(options.body);
+        assert.equal(body.reverse_proxy,'https://example.invalid/v1');
+        assert.equal(body.proxy_password,'test');
+        assert.equal(body.messages,undefined);
+        return Response.json({data:[{id:'abc'},{model:'xyz'},'abc']});
+    });
+    assert.deepEqual(await listModels({url:'https://example.invalid/v1',key:'test'},{}),['abc','xyz']);
+    assert.equal(get.mock.callCount(),2);
+});
+test('Listing models never retries a quota response',async t=>{
+    const get=t.mock.method(globalThis,'fetch',async()=>new Response('',{status:429}));
+    await assert.rejects(listModels({url:'https://example.invalid/v1',key:'test'},{}),/429/);
+    assert.equal(get.mock.callCount(),1);
+});

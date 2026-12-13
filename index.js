@@ -1,5 +1,5 @@
-import { normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
-import { localData, extras, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
+import { listModels, normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
+import { bodycordModelProvider, localData, extras, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
 import { newId, defaults, phase, status, rate, replay, rowFor, promptFor, extract, storyPrompt } from './yue-engine.mjs';
 
@@ -549,10 +549,35 @@ function applyApi(config) {
     }, 12000);
     go('settings');
 }
+function pickModel(models, choose) {
+    const dialog = el('dialog','y-model-dialog');
+    const search = input('', '搜模型名字…', 200);
+    search.type = 'search';
+    search.autocomplete = 'off';
+    const results = el('div','y-model-results');
+    const count = txt('');
+    function draw() {
+        const query = search.value.trim().toLowerCase();
+        const matches = models.filter(id => id.toLowerCase().includes(query));
+        count.textContent = !matches.length ? '没有匹配的模型' :
+            matches.length > 200 ? '匹配 ' + matches.length + ' 个，显示前 200 个，请缩小搜索范围' :
+                '共 ' + matches.length + ' 个模型';
+        results.replaceChildren(...matches.slice(0, 200).map(id =>
+            line(el('span','',id), btn('用这个', () => { dialog.close(); choose(id); }))));
+        results.scrollTop = 0;
+    }
+    search.oninput = draw;
+    dialog.append(line(title('选择模型'),btn('关闭',()=>dialog.close())),search,count,results);
+    dialog.onclose = () => dialog.remove();
+    sheet.append(dialog);
+    draw();
+    dialog.showModal();
+}
+
 function apiPage() {
     const old = getApi();
     const url = input(old?.url || '', 'https://…/v1', 500);
-    const model = input(old?.model || '', '接口提供的模型名', 180);
+    const model = input(old?.model || '', '从列表选择或手填', 512);
     const key = input('', old ? '已填写 · 不换地址可留空' : '独立接口密钥', 4096);
     key.type = 'password'; key.autocomplete = 'new-password';
     for (const i of [url, model, key]) {
@@ -572,16 +597,45 @@ function apiPage() {
         }
         info.textContent = '没找到旧版配置，请重新填写。';
     }) : null;
+    const draft = () => ({ url:url.value, model:model.value,
+        key:key.value || (url.value.trim() === old?.url ? old.key : '') });
+    const fetchModels = btn('拉取模型列表', async () => {
+        const config = draft();
+        if (!config.url.trim() || !config.key.trim()) {
+            info.textContent = '请先填写接口地址和密钥。';
+            return;
+        }
+        fetchModels.disabled = true;
+        fetchModels.textContent = '正在拉取…';
+        try {
+            const provider = await bodycordModelProvider();
+            const models = await listModels(config, ctx().getRequestHeaders(), provider);
+            if (!sheet.open || !fetchModels.isConnected) return;
+            if (draft().url !== config.url || draft().key !== config.key) {
+                info.textContent = '接口资料变了，请重新拉取。';
+                return;
+            }
+            pickModel(models, id => {
+                model.value = id;
+                info.textContent = '已选 ' + id + '，点「保存独立接口」生效。';
+            });
+        } catch(e) {
+            info.textContent = e.message;
+            tell(e.message, 'warning');
+        } finally {
+            fetchModels.textContent = '拉取模型列表';
+            fetchModels.disabled = false;
+        }
+    });
     return form('保存独立接口', () => {
         try {
-            applyApi(normalizeConfig({ url:url.value, model:model.value,
-                key:key.value || (url.value.trim() === old?.url ? old.key : '') }));
+            applyApi(normalizeConfig(draft()));
         } catch(e) { info.textContent = e.message; }
     }, title('独立推演接口'), info, legacy,
     txt('用 OpenAI 兼容接口。保存不发推演请求，失败不重试，不调用正文连接。'),
     field('接口地址',url),
     btn('填入 Gemini 兼容地址', () => { url.value = 'https://generativelanguage.googleapis.com/v1beta/openai'; key.value = ''; }),
-    field('模型名',model), field('API Key',key),
+    field('API Key',key), line(field('模型名',model), fetchModels),
     txt('地址、模型和密钥保存在当前酒馆账号的扩展设置中。完整设置备份含明文密钥，请勿分享。'),
     old ? btn('清除独立接口', () => {
         try { applyApi(null); } catch(e) { info.textContent = e.message; }

@@ -97,3 +97,14 @@
 #chat .yue-strip summary { cursor:pointer; color:inherit; width:fit-content; font:inherit; opacity:.8; padding:.2em 0 }
 #chat .yue-strip pre, #yue-jian .y-raw pre { background:transparent; color:inherit; font:inherit; white-space:pre-wrap; word-break:break-word; max-height:35dvh; overflow:auto; padding:.45em 0; margin:0 }
 #yue-jian .y-raw { font-size:13px }
+#yue-jian .y-model-dialog {
+    color:var(--ink); background:var(--bg); border:1px solid var(--line);
+    width:min(94vw,430px); max-width:94vw; border-radius:20px;
+    font:inherit; padding:16px; margin:auto; max-height:80dvh;
+}
+#yue-jian .y-model-dialog[open] { display:flex; flex-direction:column; gap:10px }
+#yue-jian .y-model-dialog::backdrop { background:#19111e77 }
+#yue-jian .y-model-results { min-height:0; overflow-y:auto; overscroll-behavior:contain }
+#yue-jian .y-model-results .y-line { border-top:1px solid var(--line); padding:7px 0 }
+#yue-jian .y-model-results span { flex:1; font-size:14px; overflow-wrap:anywhere }
+#yue-jian form > .y-line:has(input[placeholder="从列表选择或手填"]) { align-items:flex-end }
