@@ -52,7 +52,7 @@ export function adapt({ entries, prompts }, settings = {}) {
     })).filter(m => m.text && !m.text.includes('@@'));
     return { catalog, describe, patches };
 }
-export function extras(s, people, patches) {
+export function extraParts(s, people, patches) {
     const out = [], used = new Set();
     for (const [, p] of people) {
         if (p.traits && !used.has(p.species)) {
@@ -66,7 +66,10 @@ export function extras(s, people, patches) {
         if (!['reaction_ooc', 'period_reaction'].includes(m.id) && user.pregnancy === null) continue;
         out.push(m.text.replaceAll('{{user}}', () => user.name));
     }
-    return out.length ? '\n' + out.join('\n') : '';
+    return out;
+}
+export function extras(s, people, patches) {
+    return extraParts(s, people, patches).map(part => '\n' + part).join('');
 }
 
 // Store a detached snapshot in the current account's files directory, never in chat metadata.

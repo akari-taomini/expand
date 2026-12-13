@@ -16,7 +16,8 @@ export function normalizeConfig(input = {}) {
     if (!model.trim() || /[\r\n]/.test(model)) throw Error('请选择或填写模型名。');
     return { ...endpoint, model:model.trim() };
 }
-export async function requestJudge(config, prompt, headers, signal) {
+export const JUDGE_SYSTEM = '你是剧情事件提取器，只返回合法 JSON。';
+export async function requestJudge(config, prompt, headers, signal, system = JUDGE_SYSTEM) {
     const {url, model, key} = normalizeConfig(config);
     const payload = {
         chat_completion_source: 'custom', custom_url: url, model, stream: false,
@@ -24,7 +25,7 @@ export async function requestJudge(config, prompt, headers, signal) {
         secret_id: 'tao-yue-independent',
         custom_include_headers: JSON.stringify({Authorization: 'Bearer ' + key}),
         messages: [
-            {role:'system', content:'你是剧情事件提取器，只返回合法 JSON。'},
+            {role:'system', content:system},
             {role:'user', content:prompt},
         ],
     };

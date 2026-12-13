@@ -108,3 +108,11 @@
 #yue-jian .y-model-results .y-line { border-top:1px solid var(--line); padding:7px 0 }
 #yue-jian .y-model-results span { flex:1; font-size:14px; overflow-wrap:anywhere }
 #yue-jian form > .y-line:has(input[placeholder="从列表选择或手填"]) { align-items:flex-end }
+#yue-jian textarea {
+    width:100%; padding:10px; margin:4px 0; font:14px/1.65 system-ui,sans-serif;
+    resize:vertical; border-radius:12px; border:1px solid var(--line);
+    background:var(--bg); color:var(--ink); user-select:text;
+}
+#yue-jian .y-edit summary { color:var(--plum); font-weight:600 }
+#yue-jian .y-raw pre { user-select:text; -webkit-user-select:text }
+#yue-jian .y-card > p { white-space:pre-line }

@@ -1,7 +1,8 @@
+import { contentOf, judgePlan, storyPlan, PROMPT_DEFAULTS } from './yue-prompts.mjs';
 import { listModels, normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
-import { bodycordModelProvider, localData, extras, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
+import { bodycordModelProvider, localData, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
-import { newId, defaults, phase, status, rate, replay, rowFor, promptFor, extract, storyPrompt } from './yue-engine.mjs';
+import { newId, defaults, phase, status, rate, replay, rowFor, defaultRules, extract, STORY_RULES } from './yue-engine.mjs';
 
 const KEY = 'taoYueJian';
 const ctx = () => SillyTavern.getContext();
@@ -44,7 +45,8 @@ function targets(s) {
 }
 function inject() {
     const b = book(), s = b?.inject && read(b);
-    ctx().setExtensionPrompt(KEY, s ? storyPrompt(s, targets(s)) + extras(s, targets(s), b.patches) : '', 1, 1, false, 0);
+    const text = s ? storyPlan(ctx().chat, s, targets(s), b, b.prompts).text : '';
+    ctx().setExtensionPrompt(KEY, text, 1, 1, false, 0);
 }
 let activeRequest;
 let generation = 0, revision = 0, busy = false, timer, tab = 'home', who, notice = '';
@@ -66,9 +68,10 @@ function add(events, source = null) {
     if (events.length || source) b.rows.push(rowFor(read(b), events, source));
     persist();
 }
-function fingerprint(c, end) {
+function fingerprint(c, end, contentOnly = true) {
     const group = [];
-    for (let i = end; i >= 0; i--) {
+    if (contentOnly) group.push([contentOf(c.chat[end]), c.chat[end]?.swipe_id ?? 0]);
+    else for (let i = end; i >= 0; i--) {
         const m = c.chat[i];
         if (i !== end && !m?.is_user && !m?.is_system) break;
         if (m && !m.is_system) group.unshift([m.name, m.mes, m.swipe_id ?? 0]);
@@ -82,7 +85,7 @@ function fingerprint(c, end) {
 function reconcile() {
     const b = book(), c = ctx();
     if (!b) return;
-    const bad = b.rows.find(r => r.source && (!c.chat[r.source.at] || fingerprint(c, r.source.at) !== r.source.hash));
+    const bad = b.rows.find(r => r.source && (!c.chat[r.source.at] || fingerprint(c, r.source.at, !!r.source.contentOnly) !== r.source.hash));
     if (!bad) return;
     b.rows = b.rows.filter(r => !r.source || r.source.at < bad.source.at);
     notice = '原文有变，已撤回从楼层 #' + bad.source.at + ' 起的推演，手记保留。';
@@ -101,22 +104,26 @@ async function judge(at, auto = false) {
     reconcile();
     const b = book();
     if (auto && !automatic(b)) return;
-    const config = getApi();
-    if (!config) {
-        if (!auto) { tell('请先配置独立推演接口。'); go('settings'); }
-        return;
-    }
     const hash = fingerprint(c, at);
     if (auto && lastError?.at === at && lastError.hash === hash) return;
     if (b?.rows.some(r => r.source?.at === at)) {
         if (!auto) tell('这楼已经记过了。要重算可先在记录里撤回。');
         return;
     }
-    const s = read(), people = targets(s), messages = [];
-    for (let i = at; i >= 0; i--) {
-        const x = c.chat[i];
-        if (i !== at && !x.is_user && !x.is_system) break;
-        if (!x.is_system) messages.unshift({ name: x.name, text: x.mes.slice(-10000) });
+    const s = read();
+    const plan = judgePlan(c.chat, at, s, targets(s), b?.prompts, b?.discover !== false);
+    if (plan.error) {
+        notice = plan.error;
+        lastError = {at, hash, message:notice};
+        if (!auto) tell(notice);
+        redraw(); refreshBars();
+        return;
+    }
+    const { people, messages } = plan;
+    const config = getApi();
+    if (!config) {
+        if (!auto) { tell('请先配置独立推演接口。'); go('settings'); }
+        return;
     }
     const guard = generation, rev = revision;
     busy = true; inFlight = at; lastError = null;
@@ -128,7 +135,7 @@ async function judge(at, auto = false) {
     notice = '正在读取楼层 #' + at + '…';
     redraw();
     try {
-        raw = await requestJudge(config, promptFor(s, people, messages, b?.discover !== false), c.getRequestHeaders(), request.signal);
+        raw = await requestJudge(config, plan.prompt, c.getRequestHeaders(), request.signal, plan.system);
         if (guard !== generation || key !== owner() || person !== uid()) return;
         if (rev !== revision || !ctx().chat[at] || hash !== fingerprint(ctx(), at)) {
             notice = '推演时档案或原文有变化，已丢弃旧结果。';
@@ -136,7 +143,7 @@ async function judge(at, auto = false) {
             return;
         }
         const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored });
-        const source = { at, hash, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
+        const source = { at, hash, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
         const row = rowFor(s, events, source);
         const archive = book(true);
         ensureUser(archive);
@@ -289,17 +296,22 @@ function patchesPicker(root, selected) {
                 } else selected.delete(p.id);
                 renderOptions(items);
             };
-            slots.append(toggle(active, p.name), el('details', '', el('summary', '', '查看内容'), txt(p.text)));
+            const fieldText = Object.assign(el('textarea'), {value:selected.get(p.id)?.text ?? p.text, rows:7, spellcheck:false});
+            fieldText.oninput = () => {
+                if (active.checked) selected.set(p.id, {...p, text:fieldText.value, edited:true});
+            };
+            if (active.checked) slots.append(toggle(active,p.name),el('details','y-edit',el('summary','','编辑内容'),fieldText));
+            else slots.append(toggle(active,p.name),el('details','',el('summary','','查看内容'),txt(p.text)));
         }
     };
     renderOptions([...selected.values()]);
     root.append(btn('选择正文提示词', async () => {
         try {
             const { patches } = await getData();
-            for (const p of patches) if (selected.has(p.id)) selected.set(p.id, p);
+            for (const p of patches) if (selected.has(p.id) && !selected.get(p.id).edited) selected.set(p.id, p);
             renderOptions(patches);
         } catch (e) { tell(e.message, 'error'); }
-    }), txt('按需勾选。经期和孕期提示词只在人设处于对应阶段时发送。'), slots);
+    }), txt('勾选后可编辑，保存到当前聊天。经期和孕期提示词只在对应阶段发送。'), slots);
 }
 
 function sexField(value, cycle) {
@@ -358,8 +370,11 @@ function home(body, s, b) {
             line(btn('确认身世', () => go('edit')), btn('记录出生', () => go('birth'))));
     } else if (p.cycle) {
         hero.append(txt('距下次经期 ' + (p.length - p.day + 1) + ' 天 · 经期 ' + p.duration + ' 天'));
-        if (phase(p) !== '黄体期') hero.append(line(title('累计 ' + p.risk + '%'), el('small', '', '本阶段每次 +' + rate(p) + '%')),
-            txt('进入第 ' + (p.ovulation + 2) + ' 天时统一判定。'));
+        if (phase(p) !== '黄体期') hero.append(line(title('本周期累计 ' + p.risk + '%'), el('small', '', '每次 +' + rate(p) + '%')),
+            txt('再记 1 次 → ' + Math.min(100, p.risk + rate(p)) + '%　·　再过 ' + (p.ovulation + 2 - p.day) + ' 天判定'),
+            el('details', '', el('summary', '', '这个概率怎么算？'),
+                txt('经期每次 +' + p.rates[0] + '%，卵泡期 +' + p.rates[1] + '%，排卵窗口 +' + p.rates[2] + '%。累计最多 100%。'),
+                txt('进入周期第 ' + (p.ovulation + 2) + ' 天时只掷一次，1 到 100 的随机数不超过累计值就算受孕。每笔变化可在「记录」查看。')));
         else hero.append(txt('本周期判定已结束。'));
     }
     if (p.last) hero.append(txt(p.last));
@@ -754,7 +769,8 @@ function drawBars() {
         if (!owner(c) || !text || !message || message.is_user || message.is_system ||
             b?.bars === false || (!item && !latest && !running)) { prev?.remove(); continue; }
         const error = lastError?.at === at && lastError.hash === fingerprint(c,at) ? lastError : null;
-        const key = JSON.stringify([generation,revision,at,latest,running,error?.message,configured]);
+        const missing = latest && !item && !running && !contentOf(message);
+        const key = JSON.stringify([generation,revision,at,latest,running,error?.message,configured,missing]);
         if (prev?.dataset.token === key) continue;
         const box = el('div','yue-strip');
         box.dataset.token = key;
@@ -775,9 +791,11 @@ function drawBars() {
             detail.append(...changes.map(x=>el('div','',x)));
             const hidden = item.notes.filter(n => n.includes('相关人物 ·'));
             if (hidden.length) detail.append(el('details','',el('summary','','查看亲缘线索'),...hidden.map(x=>el('div','',x))));
+            if (item.row.source.cost) detail.append(el('div','','推演读取 ' + item.row.source.depth + ' 楼 · 输入约 ' + item.row.source.cost + ' Token'));
             if (item.row.source.raw) detail.append(rawDetails(item.row.source.raw));
             box.append(detail);
         } else if (running) head.append(el('span','','推演中…'));
+        else if (missing) head.append(el('span','','未找到正文 · 已跳过'));
         else {
             head.append(btn(getApi() ? '手动推演' : '配置独立接口', () => getApi() ? judge(at) : go('settings')));
             if (error) {
@@ -791,6 +809,68 @@ function drawBars() {
             prev.replaceWith(box);
         } else text.after(box);
     }
+}
+
+function promptPage(body,b,s) {
+    const cfg = { ...PROMPT_DEFAULTS, ...b?.prompts };
+    const depth = num(cfg.depth,1,20);
+    const storyBudget = num(cfg.storyBudget,100,200000);
+    const judgeBudget = num(cfg.judgeBudget,100,200000);
+    const sceneOnly = check(cfg.sceneOnly), traits = check(cfg.traits);
+    const family = check(cfg.family), zones = check(cfg.zones);
+    const area = (value, placeholder, rows=5) => Object.assign(el('textarea'),{
+        value, placeholder, rows, spellcheck:false,
+    });
+    const rulesDefault = defaultRules(b?.discover !== false).trim();
+    const system = area(cfg.system,'可选，留空只使用内置系统提示。');
+    const rules = area(cfg.rules || rulesDefault,'留空恢复内置记录规则',12);
+    const story = area(cfg.story || STORY_RULES,'留空恢复默认正文提示',5);
+    const edit = (label, input, original) => el('details','y-edit',el('summary','',label),
+        input,btn('恢复默认',()=>{input.value=original; update();}));
+    const draft = () => ({
+        depth: +depth.value, sceneOnly:sceneOnly.checked, traits:traits.checked,
+        family:family.checked, zones:zones.checked,
+        judgeBudget:+judgeBudget.value,storyBudget:+storyBudget.value,
+        system:system.value, rules:rules.value.trim() === rulesDefault ? '' : rules.value,
+        story:story.value.trim() === STORY_RULES ? '' : story.value,
+    });
+    const counts = txt('');
+    const judgeOut = el('pre'), storyOut = el('pre');
+    const showJudge = el('details','y-raw',el('summary','','预览独立推演'),judgeOut);
+    const showStory = el('details','y-raw',el('summary','','预览月笺注入正文的内容'),storyOut);
+    function update() {
+        const c = ctx(), settings = draft();
+        const j = judgePlan(c.chat,c.chat.length-1,s,targets(s),settings,b?.discover !== false);
+        const main = storyPlan(c.chat,s,targets(s),b || {inject:true},settings);
+        counts.textContent = [
+            j.error || ('推演约 ' + j.cost + ' Token · ' + j.depth + ' 楼 · ' + j.people.length + ' 人'),
+            j.removed ? '已省略 ' + j.removed + ' 楼旧正文' : '',
+            '正文注入约 ' + main.cost + ' Token' + (main.removed ? '（超预算，部分内容未发）' : ''),
+        ].filter(Boolean).join('　');
+        judgeOut.textContent = j.error || 'System\n' + j.system + '\n\nUser\n' + j.prompt;
+        storyOut.textContent = main.text || (main.removed ? '超预算，未注入。' : '正文联动已关闭。');
+    }
+    const f = form('保存本聊天提示词', () => {
+        const x = book(true);
+        x.prompts = draft();
+        lastError = null;
+        ensureUser(x); persist(); notice = '已保存本聊天提示词。'; go('home',uid());
+    }, title('发送范围 · 仅当前聊天'),
+        txt('只取 AI 回复的 <content> 正文。标签缺失就跳过，不发送用户楼。旧楼只供理解，不重复记账。'),
+        field('推演读取最近几楼 AI 回复（含本楼）',depth),
+        toggle(sceneOnly,'只带正文提到的 NPC 和孩子'),
+        txt('人设始终保留。推演按选中楼数匹配名字，写正文时看最近两楼。'),
+        line(field('推演上限 · Token',judgeBudget),field('正文注入上限 · Token',storyBudget)),
+        txt('本地估算输入量，实际以模型为准。推演先减旧楼，本楼仍超限就不发。'),
+        title('独立推演'),field('自填系统提示 · 放在记录规则前',system),
+        edit('编辑记录规则',rules,rulesDefault),
+        txt('保留 events、newPeople 和原有字段名，月笺按这些字段读取结果。'),
+        title('给正文模型'),edit('编辑正文提示',story,STORY_RULES),
+        toggle(traits,'种族资料'),toggle(zones,'敏感带与等级'),toggle(family,'已公开的亲缘'),
+        counts,showJudge,showStory,
+        txt('预览只在本机生成，不调用模型。提示词随聊天保存，导出聊天会包含这些内容。'));
+    f.addEventListener('input',update);
+    body.append(f); update();
 }
 
 function settingsPage(body, b) {
@@ -820,7 +900,7 @@ function settingsPage(body, b) {
         ensureUser(x);
         persist(); notice = ''; go('home', uid());
     }, toggle(auto, '每次角色回复后自动推演'),
-    txt('默认手动。开启后每次新回复只请求一次独立接口，读取本轮对话和跟踪名单。'),
+    txt('默认手动。开启后每次新回复只请求一次独立接口，按「提示词」页的范围读取正文。'),
     toggle(showBars, '回复下显示透明状态栏'), toggle(handle,'显示贴边月牙（全局）'),
     toggle(discover, '推演时自动新增 NPC'),
     txt('只为有名字、明确出场的女性或明确可孕者建档。没说周期日时，随机从第 6 至 28 天起算，可手动校准。删除后不会自动加回。'),
@@ -829,7 +909,7 @@ function settingsPage(body, b) {
     archivePage());
     if (getApi()) body.append(api);
 }
-const navigation = { home: '当前', npc: 'NPC', kids: '孩子', log: '记录', settings: '设置' };
+const navigation = { home: '当前', npc: 'NPC', kids: '孩子', log: '记录', prompts: '提示词', settings: '设置' };
 function render() {
     const b = book(), s = read();
     const head = line(el('div', 'y-brand', el('i', 'fa-solid fa-moon'), ' 月笺'), btn('关闭', () => sheet.close()));
@@ -847,6 +927,7 @@ function render() {
         case 'kids': kids(body, s); break;
         case 'birth': case 'child': childPage(body, s); break;
         case 'log': logs(body, s); break;
+        case 'prompts': promptPage(body,b,s); break;
         case 'settings': settingsPage(body, b); break;
         case 'edit': editor(body, s); break;
         case 'manual': manual(body, s); break;
@@ -897,6 +978,7 @@ on('PERSONA_CHANGED', reset);
 on('PERSONA_RENAMED', reset);
 on('PERSONA_DELETED', ({ avatarId }) => { delete prefs().species['u:' + avatarId]; delete prefs().profiles?.['u:' + avatarId]; delete prefs().bodies?.['u:' + avatarId]; ctx().saveSettingsDebounced(); mount(); });
 on('CHAT_CHANGED', reset);
+on('GENERATION_AFTER_COMMANDS', inject);
 on('CHAT_RENAMED', ({oldFileName, newFileName}) => {
     const b = ctx().chatMetadata[KEY];
     if (!b || !owner()) return;
@@ -906,13 +988,13 @@ on('CHAT_RENAMED', ({oldFileName, newFileName}) => {
     }
 });
 for (const ev of ['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_UPDATED']) on(ev, () => {
-    reconcile(); redraw(); refreshBars();
+    reconcile(); inject(); redraw(); refreshBars();
 });
 for (const ev of ['MESSAGE_RECEIVED', 'MESSAGE_SWIPED']) on(ev, (i, type) => {
     refreshBars();
     if (type === 'first_message' || !book()) return;
-    reconcile(); redraw(); refreshBars();
-    if (automatic() && getApi()) queue(Number(i));
+    reconcile(); inject(); redraw(); refreshBars();
+    if (automatic() && getApi() && contentOf(ctx().chat[i])) queue(Number(i));
 });
 for (const ev of ['CHARACTER_MESSAGE_RENDERED','USER_MESSAGE_RENDERED','MORE_MESSAGES_LOADED','GENERATION_ENDED']) on(ev, refreshBars);
 mount();
