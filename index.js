@@ -1,4 +1,5 @@
-import { contentOf, judgePlan, storyPlan, PROMPT_DEFAULTS } from './yue-prompts.mjs';
+import { panelLabels, floorFields, babyLine, panelRule } from './yue-panel.mjs';
+import { contentOf, judgeInput, extraTags, judgePlan, storyPlan, PROMPT_DEFAULTS } from './yue-prompts.mjs';
 import { listModels, normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
 import { bodycordModelProvider, localData, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
@@ -14,7 +15,7 @@ function bodyPatch(person) {
     const mode = bodySetting();
     if (!mode || (person.sex === mode.sex && person.cycle === mode.cycle)) return {};
     const patch = { sex: mode.sex, cycle: mode.cycle };
-    if (!mode.cycle) Object.assign(patch, { pregnancy: null, parent: '', last: '', candidates: [], risk: 0 });
+    if (!mode.cycle) Object.assign(patch, { babies:[],d5:'',implantDay:0,litterType:'',pregnancy: null, parent: '', last: '', candidates: [], risk: 0 });
     return patch;
 }
 const species = () => prefs().species[uid()] || '人类';
@@ -68,9 +69,9 @@ function add(events, source = null) {
     if (events.length || source) b.rows.push(rowFor(read(b), events, source));
     persist();
 }
-function fingerprint(c, end, contentOnly = true) {
+function fingerprint(c, end, contentOnly = true, tags) {
     const group = [];
-    if (contentOnly) group.push([contentOf(c.chat[end]), c.chat[end]?.swipe_id ?? 0]);
+    if (contentOnly) group.push([tags?.length ? judgeInput(c.chat[end],tags) : contentOf(c.chat[end]), c.chat[end]?.swipe_id ?? 0]);
     else for (let i = end; i >= 0; i--) {
         const m = c.chat[i];
         if (i !== end && !m?.is_user && !m?.is_system) break;
@@ -85,8 +86,12 @@ function fingerprint(c, end, contentOnly = true) {
 function reconcile() {
     const b = book(), c = ctx();
     if (!b) return;
-    const bad = b.rows.find(r => r.source && (!c.chat[r.source.at] || fingerprint(c, r.source.at, !!r.source.contentOnly) !== r.source.hash));
-    if (!bad) return;
+    let pruned=false;
+    for (const at of Object.keys(b.excluded || {})) if (!excluded(c,b,+at)) {
+        delete b.excluded[at]; pruned=true;
+    }
+    const bad = b.rows.find(r => r.source && (!c.chat[r.source.at] || fingerprint(c, r.source.at, !!r.source.contentOnly,r.source.tags) !== r.source.hash));
+    if (!bad) { if (pruned) persist(); return; }
     b.rows = b.rows.filter(r => !r.source || r.source.at < bad.source.at);
     notice = '原文有变，已撤回从楼层 #' + bad.source.at + ' 起的推演，手记保留。';
     persist();
@@ -94,7 +99,7 @@ function reconcile() {
 function redraw() {
     if (sheet.open && ['home', 'log', 'npc'].includes(tab)) render();
 }
-async function judge(at, auto = false, manualDate = '') {
+async function judge(at, auto = false, manualDate = '', redo = false) {
     const c = ctx(), m = c.chat[at], key = owner(c), person = uid();
     if (!key || !user_avatar || !m || m.is_user || m.is_system || !m.mes?.trim() || m.mes === '...') {
         if (!auto) tell('等角色回复后再推演。');
@@ -104,18 +109,23 @@ async function judge(at, auto = false, manualDate = '') {
     reconcile();
     const b = book();
     if (auto && !automatic(b)) return;
-    const hash = fingerprint(c, at);
+    if (excluded(c,b,at)) { if (!auto) tell('这楼已排除，点「已排除」可恢复。'); return; }
+    if (b?.rows.some(r=>r.source?.at>at)) { if (!auto) tell('后面的楼层已入账，不能倒序推演。'); return; }
+    const tags = b?.prompts?.extraTags || [];
+    const hash = fingerprint(c, at,true,tags);
     if (auto && lastError?.at === at && lastError.hash === hash) return;
-    if (b?.rows.some(r => r.source?.at === at)) {
+    const replace = b?.rows.find(r=>r.source?.at===at);
+    if (replace && (!redo || replace!==b.rows.at(-1))) {
         if (!auto) tell('这楼已经记过了。要重算可先在记录里撤回。');
         return;
     }
-    const s = read();
+    if (redo && (!replace || !confirm('调用一次独立接口重新推演？成功后才替换本楼原记录。'))) return;
+    const s = replace ? read({...b,rows:b.rows.slice(0,-1)}) : read();
     if (manualDate && s.date) {
         const days = (Date.parse(manualDate) - Date.parse(s.date)) / 86400000;
         if (days < 0 || days > 3650) return tell('日期早于当前剧情或跨度超过 3650 天，请先在「推进时间」里校准日期。');
     }
-    const plan = judgePlan(c.chat, at, s, targets(s), b?.prompts, b?.discover !== false, manualDate);
+    const plan = judgePlan(c.chat, at, s, targets(s), b?.prompts, b?.discover !== false, manualDate, i=>excluded(c,b,i));
     if (plan.error) {
         notice = plan.error;
         lastError = {at, hash, message:notice};
@@ -130,7 +140,7 @@ async function judge(at, auto = false, manualDate = '') {
         return;
     }
     const guard = generation, rev = revision;
-    busy = true; inFlight = at; lastError = null;
+    pending.delete(at); busy = true; inFlight = at; lastError = null;
     const request = new AbortController();
     activeRequest = request;
     const timeout = setTimeout(() => request.abort(), 100000);
@@ -140,27 +150,32 @@ async function judge(at, auto = false, manualDate = '') {
     redraw();
     try {
         raw = await requestJudge(config, plan.prompt, c.getRequestHeaders(), request.signal, plan.system);
-        if (guard !== generation || key !== owner() || person !== uid()) return;
-        if (rev !== revision || !ctx().chat[at] || hash !== fingerprint(ctx(), at)) {
+        if (request.signal.aborted || guard !== generation || key !== owner() || person !== uid()) return;
+        if (rev !== revision || !ctx().chat[at] || hash !== fingerprint(ctx(), at,true,tags)) {
             notice = '推演时档案或原文有变化，已丢弃旧结果。';
             tell(notice);
             return;
         }
         const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored, manualDate });
-        const source = { at, hash, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
+        const source = { at, hash, tags, manualDate, person, identity:{name:s.people[person].name,species:s.people[person].species}, contentOnly:true, cost:plan.cost, depth:plan.depth, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
         const row = rowFor(s, events, source);
         const archive = book(true);
-        ensureUser(archive);
-        archive.rows.push(row);
-        const next = read(archive);
+        if (replace && archive.rows.at(-1)!==replace) return;
+        const staged = {...archive,rows:replace ? archive.rows.slice(0,-1) : archive.rows.slice()};
+        ensureUser(staged);
+        staged.rows.push(row);
+        const next = read(staged);
         const me = next.people[person];
         source.summary = [me.name, me.cycle || me.pregnancy !== null ? status(me) : me.species,
             me.risk ? '累计 ' + me.risk + '%' : '', me.zones.length ? '敏感带 ' + me.zones.length + ' 处' : ''].filter(Boolean).join(' · ');
+        archive.rows = staged.rows;
         persist();
         notice = '#' + at + ' · ' + (read().log.at(-1).notes.join(' / ') || '本轮没有变化');
         if (!auto && !sheet.open && archive.bars === false) tell('推演已完成。');
     } catch (err) {
-        if (guard === generation) {
+        if (guard === generation && request.signal.reason==='floor-cancelled') {
+            notice='已停止本楼推演，未写入结果。';
+        } else if (guard === generation) {
             notice = '推演失败 · ' + (err.message || '请检查独立接口').slice(0, 100);
             lastError = {at,hash,message:notice,raw:raw.slice(0,24000)};
             tell(notice, 'error');
@@ -175,7 +190,8 @@ async function judge(at, auto = false, manualDate = '') {
 const pending = new Set();
 function queue(at) {
     if (!Number.isInteger(at) || at === inFlight) return;
-    pending.add(at);
+    if (excluded(ctx(),book(),at)) return;
+    pending.add(at); refreshBars();
     const guard = generation;
     clearTimeout(timer);
     const run = () => {
@@ -184,8 +200,9 @@ function queue(at) {
             timer = setTimeout(run, 600);
             return;
         }
+        if (!pending.size) { refreshBars(); return; }
         const next = Math.min(...pending);
-        pending.delete(next);
+        pending.delete(next); refreshBars();
         judge(next, true).finally(() => {
             if (guard === generation && pending.size) {
                 clearTimeout(timer);
@@ -341,10 +358,10 @@ function bindPage(body) {
         const data = picked.species === species() ? picked : {};
         (prefs().profiles ??= {})[uid()] = data;
         const old = book();
+        const extra = {quality:data.quality ?? 1,litter:data.litter || null,implantRange:data.implantRange || null};
         if (old && data.length && read(old).people[uid()].day <= data.length) {
-            add([{type: 'profile', id: uid(), patch: {length:data.length, ovulation:data.ovulation, duration:data.duration, ...(data.due ? {due:data.due} : {})}}]);
-        } else if (old && data.due) add([{type:'profile', id:uid(), patch:{ due:data.due }}]);
-        else if (old) { ensureUser(old); persist(); }
+            add([{type: 'profile', id: uid(), patch: {...extra,length:data.length, ovulation:data.ovulation, duration:data.duration, ...(data.due ? {due:data.due} : {})}}]);
+        } else if (old) add([{type:'profile',id:uid(),patch:{...extra,...(data.due ? {due:data.due} : {})}}]);
         ctx().saveSettingsDebounced();
         revision++;
         inject(); mount(); sheet.close();
@@ -377,7 +394,7 @@ function home(body, s, b) {
         if (phase(p) !== '黄体期') hero.append(line(title('本周期累计 ' + p.risk + '%'), el('small', '', '每次 +' + rate(p) + '%')),
             txt('再记 1 次 → ' + Math.min(100, p.risk + rate(p)) + '%　·　再过 ' + (p.ovulation + 2 - p.day) + ' 天判定'),
             el('details', '', el('summary', '', '这个概率怎么算？'),
-                txt('经期每次 +' + p.rates[0] + '%，卵泡期 +' + p.rates[1] + '%，排卵窗口 +' + p.rates[2] + '%。累计最多 100%。'),
+                txt('阶段基础率 · 经期 ' + p.rates[0] + '%，卵泡期 ' + p.rates[1] + '%，排卵窗口 ' + p.rates[2] + '%。每次乘以卵子质量 '+p.quality+'，累计最多 100%。'),
                 txt('进入周期第 ' + (p.ovulation + 2) + ' 天时只掷一次，1 到 100 的随机数不超过累计值就算受孕。每笔变化可在「记录」查看。')));
         else hero.append(txt('本周期判定已结束。'));
     }
@@ -396,6 +413,7 @@ function home(body, s, b) {
     body.append(line(clock, btn('推进时间', () => go('clock'))), tabs, hero,
         getApi() && !busy ? dateBox : '',
         line(action, btn('手动记录', () => go('manual'))),
+        el('details','y-edit',el('summary','','完整身体状态'),personPanel(p,who,{events:[]})),
         txt(notice || (automatic(b) && getApi() ? '自动推演已开 · 每次新回复后读取本轮剧情' : '手动推演 · 仅使用月笺独立接口')),
         card(line(title('敏感带'), btn('＋ 记录', () => go('zone'))),
             ...p.zones.map(z => line(el('div', 'y-fill', title(z.area + ' · ' + z.level + '/5'), txt([z.note, z.when].filter(Boolean).join(' · '))),
@@ -409,7 +427,9 @@ function editor(body, s) {
     const me = id === uid();
     const name = input(p.name, '输入 NPC 名字');
     const race = input(p.species, '人类', 24);
-    let traits = { species: p.species, traits: p.traits };
+    let traits = { species:p.species, traits:p.traits, litter:p.litter, implantRange:p.implantRange };
+    const quality = Object.assign(num(p.quality ?? 1,0,100),{step:'any'});
+    const births = num(p.births || 0,0,9999);
     const ovu = num(p.ovulation, 3, 728);
     const on = check(p.cycle), len = num(p.length, 7, 730), dur = num(p.duration, 1, 14);
     const sex = sexField(p.sex, on);
@@ -418,7 +438,8 @@ function editor(body, s) {
     const rates = p.rates.slice(0, 3).map(v => num(v, 0, 100));
     const advanced = el('details', '', el('summary', '', '调整周期与概率'),
         line(field('周期天数', len), field('经期天数', dur)), line(field('排卵日', ovu), field('孕期天数', due)),
-        txt('每次增加多少个百分点？以下是剧情游戏数值。'),
+        line(field('卵子质量 · 倍率',quality),field('已生产次数',births)),
+        txt('每次增加值为下方阶段基础率乘以卵子质量。默认倍率 1。'),
         line(...rates.map((x, i) => field(['经期', '卵泡期', '排卵窗口'][i], x))),
         txt('排卵窗口包括排卵日及其前后各一天，结束后掷一次 1–100。点数不超过累计值即受孕。'));
     advanced.open = fresh;
@@ -441,7 +462,9 @@ function editor(body, s) {
         }
         if (!me) patch.species = race.value.trim() || '人类';
         if (!me) patch.traits = patch.species === traits.species ? traits.traits || '' : '';
-        const changes = { ovulation:+ovu.value, cycle: on.checked, length, duration, day: +day.value, due: +due.value,
+        if (!me) Object.assign(patch,{litter:patch.species===traits.species ? traits.litter || null : null,
+            implantRange:patch.species===traits.species ? traits.implantRange || null : null});
+        const changes = { quality:+quality.value,births:+births.value,ovulation:+ovu.value, cycle: on.checked, length, duration, day: +day.value, due: +due.value,
             pregnancy: on.checked && +preg.value || null, parent: on.checked && +preg.value ? parent.value.trim() : '', rates: [...rates.map(x => +x.value), 0] };
         for (const [k, v] of Object.entries(changes)) if (fresh || JSON.stringify(v) !== JSON.stringify(p[k])) patch[k] = v;
         if (changes.pregnancy !== p.pregnancy || !changes.cycle || (changes.day > changes.ovulation + 1 && p.risk))
@@ -451,7 +474,7 @@ function editor(body, s) {
     }, me ? title(p.name + ' · ' + p.species) : field('名字', name),
         !me ? field('种族 · 可直接输入', races(race)) : btn('人设种族与性别', () => go('bind')),
         !me ? picker(race, v => {
-            traits = v;
+            traits = v; quality.value=v.quality ?? 1;
             if (v.due) due.value = v.due;
             if (v.length) { len.value = v.length; ovu.value = v.ovulation; dur.value = v.duration; }
         }) : null,
@@ -497,22 +520,46 @@ function npcPage(body, s) {
             if (!confirm('删除当前聊天里这个 NPC 的档案和个人记录？孩子档案会保留。')) return;
             const b = book();
             if (!(b.ignored ??= []).includes(p.name)) b.ignored.push(p.name);
-            const births = b.rows.flatMap(r => r.events).filter(e => e.id === id && e.type === 'birth' && s.children[e.key]);
+            const births = b.rows.flatMap(r => r.events).filter(e => e.id === id && e.type === 'birth');
             for (const r of b.rows) r.events = r.events.filter(e => e.id !== id);
-            for (const e of births) b.rows.push(rowFor(s, [{ type: 'child', key: e.key, child: s.children[e.key] }]));
+            for (const [key,child] of Object.entries(s.children)) if (births.some(e=>key===e.key || key.startsWith(e.key+'-')))
+                b.rows.push(rowFor(s,[{type:'child',key,child}]));
             who = uid(); notice = ''; persist(); go('npc');
         }))));
 }
 function kids(body, s) {
     body.append(btn('＋ 补录孩子', () => go('child', 'new'), 'y-main'), txt('真实身世只记在本聊天。填了对外身份，正文才会收到公开的亲缘关系。'));
     for (const [id, p] of targets(s)) if (p.pregnancy !== null) body.append(card(title('孕期 · ' + p.name),
-        txt('另一方 · ' + (p.parent || '待确认')), line(btn('确认身世', () => go('edit', id)), btn('记录出生', () => go('birth', id)))));
+        txt('另一方 · ' + (p.parent || '待确认')), ...p.babies.map((k,i)=>txt(babyLine(k,i,p))),
+        btn('编辑胎儿资料',()=>go('fetus',id)),line(btn('确认身世', () => go('edit', id)), btn('记录出生', () => go('birth', id)))));
     for (const [id, child] of Object.entries(s.children)) body.append(card(
         line(title(child.name), btn('编辑', () => go('child', id))),
         txt('生育方 · ' + child.mother + '　另一方 · ' + (child.parent || '待确认')),
         !child.parent && child.candidates?.length ? txt('候选 · ' + child.candidates.join('、')) : null,
         child.publicParent ? txt('对外身份 · ' + child.publicParent + ' 的孩子') : null,
+        ...[child.group,child.species,child.sex,child.dom && '显性 '+child.dom,child.rec && '隐性 '+child.rec,child.talent && '天赋 '+child.talent].filter(Boolean).map(txt),
         txt('出生 · ' + (child.born || '未填写'))));
+}
+function fetusPage(body,s) {
+    const p=s.people[who];
+    if (!p || p.pregnancy===null) return;
+    const rows=el('div');
+    const inputs=[];
+    const keys={species:'种族',sex:'性别',parent:'真实致孕方',group:'同卵组',dom:'显性',rec:'隐性',talent:'天赋'};
+    function append(k={}) {
+        if (inputs.length>=20) return tell('最多逐个登记 20 胎。');
+        const fields=Object.entries(keys).map(([key,label])=>[key,label,input(k[key] || '',key==='parent'?p.parent || '待确认':'可留空',60)]);
+        inputs.push(fields);
+        rows.append(card(title('子 '+inputs.length),...fields.map(([,label,x])=>field(label,x))));
+    }
+    (p.babies.length ? p.babies : [{}]).forEach(append);
+    body.append(form('保存胎儿资料',()=>{
+        const babies=inputs.map(fields=>Object.fromEntries(fields.map(([key,,x])=>[key,x.value.trim()])));
+        saveAndGo([{type:'profile',id:who,patch:{babies,litterType:''}}],'kids');
+    },title(p.name+' · 胎儿资料'),txt('同卵的填相同组名。未填致孕方时沿用这一胎的另一方。'),rows,
+    line(btn('＋ 增加一胎',()=>append()),btn('移除末胎',()=>{
+        if (inputs.length>1) { inputs.pop(); rows.lastChild.remove(); }
+    }))));
 }
 function childPage(body, s) {
     const birth = tab === 'birth', fresh = who === 'new', p = s.people[who];
@@ -520,15 +567,16 @@ function childPage(body, s) {
     const names = targets(s).map(([, q]) => q.name);
     const name = input(child.name, '名字或小名'), mother = input(child.mother, '生育方'), parent = input(child.parent, '待确认'), born = input(child.born, '剧情日期或时间');
     const publicParent = input(child.publicParent, '留空不告诉正文');
+    const more = birth ? p.babies.slice(1).map(()=>input('','未取名可留空')) : [];
     if (birth) { mother.readOnly = true; born.readOnly = true; }
     body.append(form(birth ? '确认出生并结束孕期' : '保存孩子', () => {
         if (!mother.value.trim() || !name.value.trim()) return tell('请填写孩子名字和生育方。');
-        const data = { name: name.value.trim(), mother: mother.value.trim(), parent: parent.value.trim(), publicParent: publicParent.value.trim(), born: born.value.trim(), candidates: child.candidates || [] };
+        const data = { ...child, name: name.value.trim(), mother: mother.value.trim(), parent: parent.value.trim(), publicParent: publicParent.value.trim(), born: born.value.trim(), candidates: child.candidates || [] };
         saveAndGo(birth ? [
             { type: 'profile', id: who, patch: { parent: data.parent } },
-            { type: 'birth', id: who, name: data.name, publicParent: data.publicParent }
+            { type: 'birth', id: who, name:data.name,names:[data.name,...more.map(x=>x.value.trim())],publicParent:data.publicParent }
         ] : [{ type: 'child', key: fresh ? newId() : who, child: data }], 'kids');
-    }, field('孩子名字', name), field('生育方', choices(mother, names)), field('另一方', choices(parent, [...(child.candidates || []), ...names])),
+    }, field(more.length?'子 1 名字':'孩子名字', name), ...more.map((x,i)=>field('子 '+(i+2)+' 名字',x)),field('生育方', choices(mother, names)), field('另一方', choices(parent, [...(child.candidates || []), ...names])),
     child.candidates?.length ? txt('本周期相关人物 · ' + child.candidates.join('、')) : null,
     field('对外身份 · 名义上的另一方', choices(publicParent, names)),
     txt('填了这格，写正文的模型会收到孩子名字、生育方和名义上的另一方。真实的另一方和候选名单只留在这里。'),
@@ -543,6 +591,7 @@ function logs(body, s) {
     for (const { row, notes, when } of rows.slice(0, 80)) {
         const item = card(line(title(row.source ? '推演 · #' + row.source.at : '手记'), el('small', '', when)),
             ...notes.map(txt));
+        if (row.source) item.append(snapshotPanel(book(),{row,when}));
         if (row.source?.raw) item.append(rawDetails(row.source.raw));
         if (!notes.length) item.append(txt('没有变化'));
         if (row === rows[0].row) item.append(btn('撤回这条', () => {
@@ -765,65 +814,147 @@ function refreshBars() {
     cancelAnimationFrame(statusFrame);
     statusFrame = requestAnimationFrame(drawBars);
 }
+function personPanel(p,id,row) {
+    const {fields,meter} = floorFields(p,id,row,phase(p),rate(p));
+    const block = el('section','yue-person',
+        el('strong','',[p.name,p.species,p.sex].filter(Boolean).join(' · ')));
+    if (meter) block.append(Object.assign(el('progress'),{max:meter[1],value:meter[0]}));
+    const grid = el('dl','yue-values');
+    for (const [key,label] of Object.entries({...panelLabels,period:'经期监测'})) {
+        if (!fields[key]) continue;
+        grid.append(el('dt','',label),el('dd','',fields[key]));
+    }
+    block.append(grid);
+    return block;
+}
+// Materialize an old snapshot only when opened. Never consult today's persona.
+function snapshotPanel(b,item,borrowed=false) {
+    const row = item.row, source = row.source;
+    const label = borrowed ? '沿用第 '+source.at+' 楼 · '+item.when : '本楼状态 · '+item.when;
+    const panel = el('details','yue-snapshot',el('summary','',label));
+    panel.ontoggle = () => {
+        if (!panel.open || panel.childElementCount>1 || b!==book()) return;
+        const pos = b.rows.indexOf(row);
+        if (pos<0) return;
+        const saved = replay(b.rows.slice(0,pos+1));
+        const actor = source.person || Object.keys(saved.people).find(k=>k.startsWith('u:'));
+        for (const id of [actor,...Object.keys(saved.people).filter(k=>k.startsWith('n:'))]) {
+            const p = saved.people[id];
+            if (!p) continue;
+            if (id===actor && source.identity) Object.assign(p,source.identity);
+            panel.append(personPanel(p,id,borrowed ? {events:[]} : row));
+        }
+    };
+    return panel;
+}
+function excluded(c,b,at) {
+    const hash = b?.excluded?.[at];
+    return !!hash && !!c.chat[at] && hash===fingerprint(c,at);
+}
+function cancelFloor(at) {
+    pending.delete(at);
+    if (inFlight===at) activeRequest?.abort('floor-cancelled');
+    refreshBars();
+}
+function flipFloor(at) {
+    const b=book(true), c=ctx();
+    if (!b || !c.chat[at]) return;
+    if (busy && inFlight!==at) return tell('请等正在推演的楼层结束。');
+    const off = excluded(c,b,at);
+    if (!off && b.rows.some(r=>r.source?.at===at)) {
+        if (!confirm('排除此楼会撤回本楼和后续推演，手记保留。确认排除？')) return;
+        b.rows=b.rows.filter(r=>!r.source || r.source.at<at);
+    }
+    if (off) delete b.excluded[at];
+    else {
+        cancelFloor(at);
+        (b.excluded ??= {})[at]=fingerprint(c,at);
+    }
+    if (lastError?.at===at) lastError=null;
+    persist(); redraw();
+}
 function drawBars() {
     const chat = document.querySelector('#chat');
     if (!chat) return;
-    const b = book(), c = ctx();
+    const b=book(), c=ctx(), enabled=owner(c) && b?.bars!==false;
     const history = new Map();
-    if (b && b.bars !== false) {
-        for (const item of read(b).log) if (item.row.source) history.set(item.row.source.at,item);
+    if (enabled && b) for (const item of replay(b.rows).log) {
+        if (item.row.source) history.set(item.row.source.at,item);
     }
+    const floors = [...history.keys()].sort((a,b)=>a-b);
     const end = c.chat.length - 1, configured = !!getApi();
+    const last = floors.at(-1) ?? -1;
+    let gap = last+1;
+    while (gap<end && (!contentOf(c.chat[gap]) || excluded(c,b,gap))) gap++;
+    const previous = new Map();
+    let before;
+    for (let i=0; i<=end; i++) { previous.set(i,before); if (history.has(i)) before=i; }
     for (const mes of chat.querySelectorAll('.mes[mesid]')) {
-        const at = Number(mes.getAttribute('mesid')), message = c.chat[at];
-        const text = mes.querySelector('.mes_text');
-        const prev = mes.querySelector('.yue-strip');
-        const item = history.get(at), latest = at === end, running = inFlight === at;
-        if (!owner(c) || !text || !message || message.is_user || message.is_system ||
-            b?.bars === false || (!item && !latest && !running)) { prev?.remove(); continue; }
-        const error = lastError?.at === at && lastError.hash === fingerprint(c,at) ? lastError : null;
-        const missing = latest && !item && !running && !contentOf(message);
-        const key = JSON.stringify([generation,revision,at,latest,running,error?.message,configured,missing]);
-        if (prev?.dataset.token === key) continue;
-        const box = el('div','yue-strip');
-        box.dataset.token = key;
-        const style = getComputedStyle(text);
-        box.style.fontFamily = style.fontFamily;
-        box.style.fontSize = style.fontSize;
-        box.style.color = style.color;
-        const head = el('div','yue-head',btn('☾  月笺',()=>go('home',uid())),el('i'));
+        const at=Number(mes.getAttribute('mesid')), message=c.chat[at];
+        const text = mes.querySelector('.mes_text'), prev=mes.querySelector('.yue-strip');
+        if (!enabled || !text || !message || message.is_user || message.is_system) {
+            prev?.remove(); continue;
+        }
+        const item=history.get(at), latest=at===end, running=inFlight===at;
+        const queued=pending.has(at), off=excluded(c,b,at);
+        const error=lastError?.at===at && lastError.hash===fingerprint(c,at,true,b?.prompts?.extraTags) ? lastError : null;
+        const missing=!item && !running && !off && !contentOf(message);
+        const canRun=!off && !missing && (latest || (!item && at===gap));
+        const key=JSON.stringify([generation,revision,at,latest,running,queued,off,error?.message,configured,missing,canRun]);
+        if (prev?.dataset.token===key) continue;
+        const box=el('div','yue-strip');
+        box.dataset.token=key;
+        const style=getComputedStyle(text);
+        box.style.fontFamily=style.fontFamily;
+        box.style.fontSize=style.fontSize;
+        box.style.color=style.color;
+        const toggleFloor=btn(off?'已排除':'参与推演',()=>flipFloor(at),'yue-participate');
+        toggleFloor.setAttribute('aria-pressed',String(!off));
+        toggleFloor.title=off?'恢复参与推演':'排除此楼';
+        const head=el('div','yue-head',btn('☾  月笺',()=>go('home',uid())),toggleFloor,el('i'));
         box.append(head);
-        if (item) {
-            const state = item.row.source.summary || '';
-            head.append(el('span','',item.when));
-            if (state) box.append(el('div','yue-summary',state));
-            const changes = item.notes.filter(n => !n.includes('相关人物 ·'));
-            const line = changes.slice(0,2).join('　·　') || '本轮无变化';
-            box.append(el('div','yue-change',line));
-            const detail = el('details','',el('summary','','推演明细'));
-            detail.append(...changes.map(x=>el('div','',x)));
-            const hidden = item.notes.filter(n => n.includes('相关人物 ·'));
-            if (hidden.length) detail.append(el('details','',el('summary','','查看亲缘线索'),...hidden.map(x=>el('div','',x))));
-            if (item.row.source.cost) detail.append(el('div','','推演读取 ' + item.row.source.depth + ' 楼 · 输入约 ' + item.row.source.cost + ' Token'));
-            if (item.row.source.raw) detail.append(rawDetails(item.row.source.raw));
-            box.append(detail);
-        } else if (running) head.append(el('span','','推演中…'));
-        else if (missing) head.append(el('span','','未找到正文 · 已跳过'));
-        else {
-            if (configured) head.append(btn('填日期', () => {
+        if (running || queued) head.append(btn(running?'停止推演':'取消排队',()=>cancelFloor(at)));
+        else if (canRun && (!item || item.row===b?.rows.at(-1))) {
+            if (configured && latest && !item) head.append(btn('填日期',()=>{
                 go('home',uid());
-                const d = sheet.querySelector('#yue-turn-date');
-                if (d) { d.open = true; d.scrollIntoView({block:'center'}); }
+                const d=sheet.querySelector('#yue-turn-date');
+                if (d) { d.open=true; d.scrollIntoView({block:'center'}); }
             }));
-            head.append(btn(getApi() ? '手动推演' : '配置独立接口', () => getApi() ? judge(at) : go('settings')));
+            const label=item?'重新推演':latest?'手动推演':'补推本楼';
+            head.append(btn(configured?label:'配置独立接口',()=>configured?judge(at,false,item?.row.source.manualDate || '',!!item):go('settings')));
+        }
+        if (off) box.append(el('div','yue-change','本楼不参与推演'));
+        else {
+            if (running || queued || missing) box.append(el('div','yue-change',running?'推演中…':queued?'等待推演…':'未找到正文 · 已跳过'));
             if (error) {
                 box.append(el('div','yue-change',error.message));
                 if (error.raw) box.append(rawDetails(error.raw));
             }
+            if (item) {
+                const source=item.row.source;
+                if (source.summary) box.append(el('div','yue-summary',source.summary));
+                const changes=item.notes.filter(n=>!n.includes('相关人物 ·'));
+                box.append(el('div','yue-change',changes.slice(0,2).join('　·　') || '本轮无变化'));
+                box.append(snapshotPanel(b,item));
+                const detail=el('details','yue-result',el('summary','','推演明细'),...changes.map(x=>el('div','',x)));
+                const hidden=item.notes.filter(n=>n.includes('相关人物 ·'));
+                if (hidden.length) detail.append(el('details','',el('summary','','查看亲缘线索'),...hidden.map(x=>el('div','',x))));
+                if (source.cost) detail.append(el('div','','推演读取 '+source.depth+' 楼 · 输入约 '+source.cost+' Token'));
+                if (source.raw) detail.append(rawDetails(source.raw));
+                box.append(detail);
+            } else {
+                const earlier=previous.get(at);
+                if (earlier!==undefined) box.append(snapshotPanel(b,history.get(earlier),true));
+                else if (!running && !queued && !missing) box.append(el('div','yue-change','本楼暂无推演记录'));
+            }
         }
         if (prev) {
-            const expanded = [...prev.querySelectorAll('details')].map(d=>d.open);
-            box.querySelectorAll('details').forEach((d,i)=>{ d.open = !!expanded[i]; });
+            if (prev.dataset.token?.startsWith('['+generation+',')) {
+                for (const cls of ['yue-result','yue-snapshot']) {
+                    const next=box.querySelector('.'+cls);
+                    if (next && prev.querySelector('.'+cls)?.open) next.open=true;
+                }
+            }
             prev.replaceWith(box);
         } else text.after(box);
     }
@@ -832,6 +963,11 @@ function drawBars() {
 function promptPage(body,b,s) {
     const cfg = { ...PROMPT_DEFAULTS, ...b?.prompts };
     const depth = num(cfg.depth,1,20);
+    const chosen = extraTags(cfg.extraTags).tags;
+    const withTitle = check(chosen.includes('title'));
+    const others = input(chosen.filter(t=>t!=='title').join('，'),'如 time，status，剧情日期',500);
+    const selection = () => extraTags((withTitle.checked?'title ':'') + others.value);
+    const sentTags = txt('');
     const storyBudget = num(cfg.storyBudget,100,200000);
     const judgeBudget = num(cfg.judgeBudget,100,200000);
     const sceneOnly = check(cfg.sceneOnly), traits = check(cfg.traits);
@@ -846,7 +982,7 @@ function promptPage(body,b,s) {
     const edit = (label, input, original) => el('details','y-edit',el('summary','',label),
         input,btn('恢复默认',()=>{input.value=original; update();}));
     const draft = () => ({
-        depth: +depth.value, sceneOnly:sceneOnly.checked, traits:traits.checked,
+        depth: +depth.value, extraTags:selection().tags, sceneOnly:sceneOnly.checked, traits:traits.checked,
         family:family.checked, zones:zones.checked,
         judgeBudget:+judgeBudget.value,storyBudget:+storyBudget.value,
         system:system.value, rules:rules.value.trim() === rulesDefault ? '' : rules.value,
@@ -858,23 +994,32 @@ function promptPage(body,b,s) {
     const showStory = el('details','y-raw',el('summary','','预览月笺注入正文的内容'),storyOut);
     function update() {
         const c = ctx(), settings = draft();
-        const j = judgePlan(c.chat,c.chat.length-1,s,targets(s),settings,b?.discover !== false);
+        const {tags,invalid} = selection();
+        sentTags.textContent = invalid.length ? '无法添加 · '+invalid.join('、') :
+            '读取范围 · '+['content',...tags].map(t=>'<'+t+'>').join('  ');
+        const j = excluded(c,b,c.chat.length-1) ? {error:'本楼已排除。'} :
+            judgePlan(c.chat,c.chat.length-1,s,targets(s),settings,b?.discover !== false,'',i=>excluded(c,b,i));
         const main = storyPlan(c.chat,s,targets(s),b || {inject:true},settings);
         counts.textContent = [
             j.error || ('推演约 ' + j.cost + ' Token · ' + j.depth + ' 楼 · ' + j.people.length + ' 人'),
             j.removed ? '已省略 ' + j.removed + ' 楼旧正文' : '',
+            j.messages && settings.extraTags.length ? '本楼匹配额外标签 '+(j.messages[0]?.tags?.length || 0)+' 段' : '',
             '正文注入约 ' + main.cost + ' Token' + (main.removed ? '（超预算，部分内容未发）' : ''),
         ].filter(Boolean).join('　');
         judgeOut.textContent = j.error || 'System\n' + j.system + '\n\nUser\n' + j.prompt;
         storyOut.textContent = main.text || (main.removed ? '超预算，未注入。' : '正文联动已关闭。');
     }
     const f = form('保存本聊天提示词', () => {
+        if (selection().invalid.length) return tell('请检查额外标签名。正文已默认读取，思考等隐藏区不可添加。');
         const x = book(true);
         x.prompts = draft();
         lastError = null;
         ensureUser(x); persist(); notice = '已保存本聊天提示词。'; go('home',uid());
     }, title('发送范围 · 仅当前聊天'),
-        txt('只取 AI 回复的 <content> 正文。标签缺失就跳过，不发送用户楼。旧楼只供理解，不重复记账。'),
+        txt('默认只取 AI 回复的 <content>。没有完整正文就跳过。用户楼、注释和思考不发送。'),
+        toggle(withTitle,'附带 <title> 标题与剧情时间'),
+        field('额外标签 · 用逗号分开，可留空',others),sentTags,
+        txt('正文内外都能读取。可填 time 或 <time>，清空即可移除。旧楼只供参考。'),
         field('推演读取最近几楼 AI 回复（含本楼）',depth),
         toggle(sceneOnly,'只带正文提到的 NPC 和孩子'),
         txt('人设始终保留。推演按选中楼数匹配名字，写正文时看最近两楼。'),
@@ -882,6 +1027,10 @@ function promptPage(body,b,s) {
         txt('本地估算输入量，实际以模型为准。推演先减旧楼，本楼仍超限就不发。'),
         title('独立推演'),field('自填系统提示 · 放在记录规则前',system),
         edit('编辑记录规则',rules,rulesDefault),
+        !cfg.rules || cfg.rules.includes(panelRule) ? null : btn('给自填规则补上状态栏字段',()=>{
+            if (!rules.value.includes(panelRule)) rules.value += '\n'+panelRule;
+            update();
+        }),
         txt('保留 events、newPeople 和原有字段名，月笺按这些字段读取结果。'),
         title('给正文模型'),edit('编辑正文提示',story,STORY_RULES),
         toggle(traits,'种族资料'),toggle(zones,'敏感带与等级'),toggle(family,'已公开的亲缘'),
@@ -934,7 +1083,7 @@ function render() {
     const body = el('div', 'y-body');
     const bar = tab in navigation ? el('nav', '', ...Object.entries(navigation).map(([k, v]) =>
         btn(v, () => go(k, k === 'home' ? uid() : null), tab === k ? 'y-on' : '')))
-        : btn('‹ 返回', () => owner() ? go(['child', 'birth'].includes(tab) ? 'kids' : 'home') : sheet.close(), 'y-back');
+        : btn('‹ 返回', () => owner() ? go(['child', 'birth', 'fetus'].includes(tab) ? 'kids' : 'home') : sheet.close(), 'y-back');
     sheet.replaceChildren(head, bar, body);
     if (tab === 'bind') return bindPage(body);
     if (tab === 'settings' && (!owner() || !user_avatar)) { body.append(apiPage(),archivePage()); return; }
@@ -943,6 +1092,7 @@ function render() {
         case 'home': home(body, s, b); break;
         case 'npc': npcPage(body, s); break;
         case 'kids': kids(body, s); break;
+        case 'fetus': fetusPage(body,s); break;
         case 'birth': case 'child': childPage(body, s); break;
         case 'log': logs(body, s); break;
         case 'prompts': promptPage(body,b,s); break;

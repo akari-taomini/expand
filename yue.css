@@ -116,3 +116,27 @@
 #yue-jian .y-edit summary { color:var(--plum); font-weight:600 }
 #yue-jian .y-raw pre { user-select:text; -webkit-user-select:text }
 #yue-jian .y-card > p { white-space:pre-line }
+
+/* Floor records inherit the message font and colour, including custom themes. */
+#chat .yue-strip .yue-head { flex-wrap:wrap; gap:.15em .85em }
+#chat .yue-strip .yue-head button { white-space:nowrap }
+#chat .yue-strip .yue-participate::before { content:'✓ '; opacity:.75 }
+#chat .yue-strip .yue-participate[aria-pressed=false]::before { content:'○ ' }
+#chat .yue-strip .yue-snapshot > summary { opacity:1 }
+:is(#chat .yue-strip,#yue-jian) .yue-person {
+    margin:.55em 0 .95em; padding:.65em 0 .1em; border-top:1px solid color-mix(in srgb,currentColor 22%,transparent);
+    color:inherit; font:inherit; background:transparent; text-align:start; overflow-wrap:anywhere;
+}
+:is(#chat .yue-strip,#yue-jian) .yue-person progress {
+    display:block; appearance:none; width:100%; height:3px; border:0; border-radius:5px;
+    margin:.65em 0; overflow:hidden; color:inherit; background:color-mix(in srgb,currentColor 12%,transparent);
+}
+:is(#chat .yue-strip,#yue-jian) .yue-person progress::-webkit-progress-bar { background:transparent }
+:is(#chat .yue-strip,#yue-jian) .yue-person progress::-webkit-progress-value { background:currentColor; opacity:.7 }
+:is(#chat .yue-strip,#yue-jian) .yue-person progress::-moz-progress-bar { background:currentColor }
+:is(#chat .yue-strip,#yue-jian) .yue-values {
+    display:grid; grid-template-columns:minmax(0,min(5.6em,32%)) minmax(0,1fr); gap:.36em .8em;
+    margin:.5em 0; line-height:1.62; font:inherit; padding:0;
+}
+:is(#chat .yue-strip,#yue-jian) .yue-values :is(dt,dd) { margin:0; padding:0; font:inherit; white-space:pre-line; overflow-wrap:anywhere }
+:is(#chat .yue-strip,#yue-jian) .yue-values dt { opacity:.7 }

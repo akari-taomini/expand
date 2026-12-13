@@ -1,6 +1,7 @@
+import { bodyUpdate, clearPregnancy, panelRule, pregnancyPlan, recent, recordBody } from './yue-panel.mjs';
 // All percentages are fictional game rules. Time only advances through story events.
 export const defaults = () => ({
-    sex: '', cycle: true, ovulation: 14, length: 28, duration: 5, day: 1, risk: 0, pregnancy: null,
+    quality: 1, births: 0, babies: [], recent: [], sex: '', cycle: true, ovulation: 14, length: 28, duration: 5, day: 1, risk: 0, pregnancy: null,
     parent: '', candidates: [], due: 280, zones: [], rates: [1, 3, 20, 0], last: '', species: '人类',
 });
 export function phase(p) {
@@ -12,7 +13,8 @@ export function phase(p) {
     return '黄体期';
 }
 export function rate(p) {
-    return p.rates[['经期', '卵泡期', '排卵窗口', '黄体期'].indexOf(phase(p))] ?? 0;
+    const base = p.rates[['经期', '卵泡期', '排卵窗口', '黄体期'].indexOf(phase(p))] ?? 0;
+    return Math.min(100,Math.round(base * (p.quality ?? 1) * 100) / 100);
 }
 export function status(p) {
     if (p.pregnancy !== null) return '孕期第 ' + p.pregnancy + ' 天' +
@@ -26,12 +28,15 @@ function stamp(s) {
     const t = Date.parse(s + 'T00:00:00Z');
     return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s ? t : NaN;
 }
-function advance(state, days, notes, dice) {
+function advance(state, days, notes, dice, seeds) {
     if (!days) return;
     state.elapsed += days;
     if (state.date) state.date = new Date(stamp(state.date) + days * DAY).toISOString().slice(0, 10);
     notes.push('剧情过去 ' + days + ' 天');
     for (const [id, p] of Object.entries(state.people)) {
+        p.recent = p.recent.filter(x=>state.elapsed-x.day < 3);
+        p.periodNote = '';
+        p.row1 = '';
         if (p.pregnancy !== null) p.pregnancy += days;
         else if (p.cycle) {
             const until = p.ovulation + 2 - p.day;
@@ -43,6 +48,7 @@ function advance(state, days, notes, dice) {
                 p.risk = 0;
                 if (hit) {
                     p.pregnancy = days - until + 1;
+                    pregnancyPlan(p,seeds?.[id]);
                     p.parent = p.candidates.length === 1 && p.candidates[0] !== '未注明' ? p.candidates[0] : '';
                     continue;
                 }
@@ -66,12 +72,15 @@ export function replay(entries) {
         for (const e of row.events) {
             if (e.type === 'profile') {
                 const p = state.people[e.id] ??= defaults();
+                const was = p.pregnancy;
                 Object.assign(p, e.patch);
+                if (was !== null && p.pregnancy === null) clearPregnancy(p);
+                if (was === null && p.pregnancy !== null && !p.babies.length) pregnancyPlan(p,e.seed);
                 notes.push(e.discovered ? '新建 NPC · ' + p.name + ' · 起始周期第 ' + p.day + ' 天' : p.name + ' · 更新档案');
                 continue;
             }
             if (e.type === 'pass') {
-                advance(state, e.days, notes, e.dice);
+                advance(state, e.days, notes, e.dice, e.seeds);
                 continue;
             }
             if (e.type === 'date') {
@@ -81,7 +90,7 @@ export function replay(entries) {
                     notes.push('剧情日期设为 ' + e.date);
                 } else {
                     const diff = (stamp(e.date) - stamp(state.date)) / DAY;
-                    if (diff >= 0 && diff <= 3650) advance(state, diff, notes, e.dice);
+                    if (diff >= 0 && diff <= 3650) advance(state, diff, notes, e.dice, e.seeds);
                     else notes.push('日期倒退或跨度过大，已跳过');
                 }
                 continue;
@@ -99,28 +108,38 @@ export function replay(entries) {
             const p = state.people[e.id];
             if (!p) continue;
             const note = s => notes.push(p.name + ' · ' + s);
-            if (e.type === 'zone') {
+            if (e.type === 'body') {
+                bodyUpdate(p,state,e);
+                note('更新身体状态');
+            } else if (e.type === 'zone') {
                 const z = p.zones.find(x => x.area === e.area);
                 const level = e.level ?? Math.min(5, (z?.level || 0) + 1);
                 p.zones = p.zones.filter(x => x !== z);
                 if (level) p.zones.unshift({ area: e.area, level, note: e.note || '', when: state.date || '剧情第 ' + state.elapsed + ' 天' });
                 note(e.area + (level ? ' · 敏感度 ' + level + '/5' + (e.note ? ' · ' + e.note : '') : ' 已移除'));
             } else if (e.type === 'birth' && p.pregnancy !== null) {
-                state.children[e.key] = {
-                    name: e.name || '孩子 ' + (Object.keys(state.children).length + 1),
-                    mother: p.name, parent: p.parent, publicParent: e.publicParent || '', candidates: [...p.candidates],
-                    born: state.date || '剧情第 ' + state.elapsed + ' 天',
-                };
+                const babies = Array.from({length:Math.max(1,p.babies.length,e.names?.length || 0)},(_,i)=>p.babies[i] || {});
+                const base = Object.keys(state.children).length;
+                babies.forEach((kid,i)=>{
+                    state.children[i ? e.key+'-'+i : e.key] = {
+                        ...kid, name: e.names?.[i] || (!i && e.name) || '孩子 ' + (base + i + 1),
+                        mother: p.name, parent: kid.parent || p.parent, publicParent: e.publicParent || '',
+                        candidates: [...p.candidates], born: state.date || '剧情第 ' + state.elapsed + ' 天',
+                    };
+                });
+                p.births++;
+                clearPregnancy(p);
                 Object.assign(p, { pregnancy: null, risk: 0, day: 1, last: '', parent: '', candidates: [] });
                 note('已分娩，重新计时');
             } else if (e.type === 'risk' && p.cycle && p.pregnancy === null) {
+                recent(p,state,(e.by || '对象未注明')+' · '+ e.count +' 次',true);
                 if (p.day > p.ovulation + 1) {
                     note('本周期已判定，本次不计入');
                     continue;
                 }
                 const before = p.risk;
-                const add = Math.min(100 - before, rate(p) * e.count);
-                p.risk += add;
+                const add = Math.round(Math.min(100 - before, rate(p) * e.count)*100)/100;
+                p.risk = Math.round((before+add)*100)/100;
                 note(phase(p) + ' ' + e.count + ' 次，' + before + '% + ' + add + '% → ' + p.risk + '%');
                 if (rate(p) > 0 && !p.candidates.includes(e.by || '未注明')) p.candidates = [...p.candidates, e.by || '未注明'];
                 if (e.by) note('相关人物 · ' + e.by);
@@ -135,14 +154,18 @@ export function replay(entries) {
 }
 export const newId = () => Array.from(crypto.getRandomValues(new Uint32Array(3)), v => v.toString(36)).join('-');
 export function rowFor(state, events, source = null) {
+    const seed = () => crypto.getRandomValues(new Uint32Array(1))[0] || 1;
     const ids = new Set(Object.keys(state.people));
     return { source, events: events.map(e => {
-        if (e.type === 'profile') ids.add(e.id);
+        if (e.type === 'profile') {
+            ids.add(e.id);
+            if (e.patch.pregnancy && !state.people[e.id]?.pregnancy) return {...e,seed:seed()};
+        }
         if (e.type === 'birth') return { ...e, key: newId() };
         if (e.type !== 'pass' && e.type !== 'date') return e;
         const dice = Object.fromEntries([...ids].map(id =>
             [id, Math.floor(Math.random() * 100) + 1]));
-        return { ...e, dice };
+        return { ...e, dice, seeds:Object.fromEntries([...ids].map(id=>[id,seed()])) };
     }) };
 }
 
@@ -156,8 +179,9 @@ export function defaultRules(discoverNPC = true) {
         '{"type":"date","date":"2026-01-01"} 明确的当前剧情日期，按已知年份补全，未知年份用相对天数。同一次跳时只报 date 或 pass 之一。\n' +
         '{"type":"period","id":"P0"} 明确开始来月经，持续中不重复。\n' +
         '{"type":"risk","id":"生育方编号","by":"另一方编号或姓名","count":1} 明确发生有受孕可能的行为才记，id 是可能怀孕的一方，by 是另一方，用户作为另一方时填 P0，防护完好、仅亲密接触、含糊时不记。\n' +
+        panelRule + '\n' +
         '{"type":"zone","id":"P0","area":"耳后","note":"碰到时缩了缩肩"} 明确表现出触觉敏感才记，同部位每轮一次，部位名沿用已有叫法，备注限20字。\n' +
-        '{"type":"birth","id":"P0","name":"孩子名字"} 仅孕期已完成分娩才记，孩子未取名则留空。\n';
+        '{"type":"birth","id":"P0","name":"孩子名字"} 仅孕期已完成分娩才记，孩子未取名则留空，多胎用 names 按顺序写名字。\n';
 }
 export function promptFor(s, people, messages, discoverNPC = true, rules = '', history = []) {
     const targets = people.map(([id, p], i) => ({
@@ -233,13 +257,22 @@ export function extract(text, people, options = {}) {
         if (id === null || (!id && /^N\d+$/.test(e?.id))) continue;
         if (['period', 'risk'].includes(e?.type) && people[i]?.[1]?.cycle === false) continue;
         if (!id) throw Error('推演中的人物不在名单中，未入账。');
-        if (e.type === 'zone' && short(e.area, 16)) {
+        if (e.type === 'body') {
+            const data = recordBody(e,short);
+            for (const kid of data.babies) if (kid.parent) kid.parent=parentName(kid.parent);
+            if (Object.keys(data.patch).length || data.babies.length) out.push({type:'body',id,...data});
+        } else if (e.type === 'zone' && short(e.area, 16)) {
             const area = short(e.area, 16);
             if (!seen.has(id + ':' + area)) out.push({ type: 'zone', id, area, note: short(e.note, 48) });
             seen.add(id + ':' + area);
         } else if (e.type === 'risk' && Number.isInteger(e.count ?? 1) && (e.count ?? 1) >= 1 && (e.count ?? 1) <= 30) {
             out.push({ type: 'risk', id, count: e.count ?? 1, by: parentName(e.by) });
-        } else if (['period', 'birth'].includes(e.type)) out.push({ type: e.type, id, name: short(e.name, 30) });
+        } else if (['period', 'birth'].includes(e.type)) {
+            const names = Array.isArray(e.names) ? e.names.slice(0,20).map(n=>short(n,30)) : [];
+            const prev = e.type==='birth' && out.find(x=>x.type==='birth' && x.id===id);
+            if (prev) prev.names.push(...(names.length ? names : [short(e.name,30)]));
+            else out.push({type:e.type,id,name:short(e.name,30),names:names.length ? names : [short(e.name,30)]});
+        }
         else throw Error('事件格式不对，未入账。请重试或手动记录。');
     }
     return out;

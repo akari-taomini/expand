@@ -16,6 +16,18 @@ export async function localData(settings) {
     }
     return adapt(loaded, settings);
 }
+// Project only numeric reproductive parameters out of a local codex entry.
+function panelDefaults(q,range,tiers) {
+    const extra = {};
+    if (Number.isFinite(q) && q>=0 && q<=100) extra.quality=q;
+    if (Array.isArray(range) && range.length===2 && range.every(Number.isInteger)
+        && range[0]>=1 && range[0]<=range[1] && range[1]<=400) extra.implantRange=range;
+    if (Array.isArray(tiers) && tiers.length && tiers.length<=100 &&
+        tiers.every((r,i)=>Array.isArray(r) && r.length===3 && r.every(Number.isInteger)
+        && r[0]===(i ? tiers[i-1][1]+1 : 1) && r[1]>=r[0] && r[2]>=1 && r[2]<=20)
+        && tiers.at(-1)[1]===100) extra.litter=tiers;
+    return extra;
+}
 export function adapt({ entries, prompts }, settings = {}) {
     const cfg = settings?.codex;
     const byId = new Map([...entries, ...(cfg?.custom || [])].map(e => [e.id, cfg?.overrides?.[e.id] || e]));
@@ -43,7 +55,14 @@ export function adapt({ entries, prompts }, settings = {}) {
             data.duration = Math.min(5, data.ovulation - 2);
         }
         if (due >= 1 && due <= 2000) data.due = due;
-        return data;
+        const eggs=row('egg_quality'), implant=row('implant_days');
+        const q=eggs ? ((+(eggs.min ?? eggs.max))+(+(eggs.max ?? eggs.min)))/2 : undefined;
+        const implantDays=implant && [+(implant.min || implant.max),+(implant.max || implant.min)];
+        const tiers=[];
+        for (const m of String(row('litter')?.text || '').matchAll(/(\d+)\s*[-–—~～至]\s*(\d+)\s*(\d+|单|双|[一二三四五六七八九十])(?:胎|枚|只|个|胞胎)/g)) {
+            tiers.push([+m[1],+m[2],+m[3] || ({单:1,双:2})[m[3]] || '一二三四五六七八九十'.indexOf(m[3])+1]);
+        }
+        return {...data,...panelDefaults(q,implantDays,tiers)};
     }
     const allow = ['period_reaction', 'cognition', 'pregnancy_adapt', 'maternal_real', 'maternal_anime', 'reaction_ooc'];
     const patches = prompts.filter(m => allow.includes(m.id)).map(m => ({
@@ -88,7 +107,8 @@ export function unpack(pack) {
         throw Error('资料格式不正确，请使用月笺导出的 JSON。');
     return {
         catalog:pack.entries, patches:pack.patches,
-        describe:({species, traits, length, ovulation, duration, due}) => ({
+        describe:({species, traits, length, ovulation, duration, due, quality, implantRange, litter}) => ({
+            ...panelDefaults(quality,implantRange,litter),
             species, traits: String(traits || '').slice(0,420),
             ...(Number.isInteger(length) && length>=7 && length<=730 && Number.isInteger(ovulation) &&
                 ovulation>=3 && ovulation<=length-2 && duration>0 && duration<ovulation-1 ? {length,ovulation,duration} : {}),
