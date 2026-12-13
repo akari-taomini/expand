@@ -1,0 +1,70 @@
+// Local, opt-in adapter. Only data modules of the installed extension are loaded.
+// No remote source, API keys, chat archives or Bodycord initialization entry point.
+let loaded;
+export async function localData(settings) {
+    if (!loaded) {
+        try {
+            const [catalog, prompts] = await Promise.all([
+                import('../SillyTavern-Bodycord/src/codex-data.js'),
+                import('../SillyTavern-Bodycord/src/modules.js'),
+            ]);
+            if (!catalog.BUILTIN_CODEX?.length || !prompts.MODULES?.length) throw Error();
+            loaded = { entries: catalog.BUILTIN_CODEX, prompts: prompts.MODULES };
+        } catch {
+            throw Error('找不到本机 Bodycord 2.8 的图鉴或提示词。请保留默认安装目录 SillyTavern-Bodycord，可以停用它。');
+        }
+    }
+    return adapt(loaded, settings);
+}
+export function adapt({ entries, prompts }, settings = {}) {
+    const cfg = settings?.codex;
+    const byId = new Map([...entries, ...(cfg?.custom || [])].map(e => [e.id, cfg?.overrides?.[e.id] || e]));
+    const catalog = [...byId.values()].filter(e => e.name && e.status !== 'off');
+    function describe(entry) {
+        function row(key) {
+            const seen = new Set();
+            let x = entry;
+            while (x && !seen.has(x.id)) {
+                seen.add(x.id);
+                const v = x.rows?.find(r => r.key === key);
+                if (v && (v.text || v.num || v.min || v.max)) return v;
+                x = byId.get(x.borrowFrom);
+            }
+        }
+        const length = Number(row('cycle_len')?.num);
+        const ovulation = Number(row('cycle_ovu')?.num);
+        const range = row('preg_in');
+        const scale = { 天:1, 周:7, 月:30 }[row('scale')?.text] || 1;
+        const due = Math.round(((range?.min || range?.max) + (range?.max || range?.min)) * scale / 2);
+        const data = { species: entry.name, traits: [entry.intro, entry.physio].filter(Boolean).join(' ').slice(0, 420) };
+        if (length >= 7 && length <= 730 && Number.isInteger(length) && row('ovu_mode')?.text !== '交配后排卵') {
+            data.length = length;
+            data.ovulation = ovulation >= 3 && ovulation <= length - 2 ? ovulation : Math.floor(length / 2);
+            data.duration = Math.min(5, data.ovulation - 2);
+        }
+        if (due >= 1 && due <= 2000) data.due = due;
+        return data;
+    }
+    const allow = ['period_reaction', 'cognition', 'pregnancy_adapt', 'maternal_real', 'maternal_anime', 'reaction_ooc'];
+    const patches = prompts.filter(m => allow.includes(m.id)).map(m => ({
+        id: m.id, name: m.name, text: String(settings?.modules?.[m.id]?.text || m.text)
+            .replace(/@@IF_BLEED:([^|@]+)\|[^@]+@@/g, '$1').trim(),
+    })).filter(m => m.text && !m.text.includes('@@'));
+    return { catalog, describe, patches };
+}
+export function extras(s, people, patches) {
+    const out = [], used = new Set();
+    for (const [, p] of people) {
+        if (p.traits && !used.has(p.species)) {
+            used.add(p.species);
+            out.push('种族资料 · ' + p.species + '　' + p.traits);
+        }
+    }
+    const user = people[0][1];
+    for (const m of patches || []) {
+        if (m.id === 'period_reaction' && !(user.cycle && user.pregnancy === null && user.day <= user.duration)) continue;
+        if (!['reaction_ooc', 'period_reaction'].includes(m.id) && user.pregnancy === null) continue;
+        out.push(m.text.replaceAll('{{user}}', () => user.name));
+    }
+    return out.length ? '\n' + out.join('\n') : '';
+}

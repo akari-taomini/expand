@@ -1,0 +1,11 @@
+{
+    "display_name": "月笺 · 剧情生理记录",
+    "loading_order": 100,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "yue.css",
+    "author": "桃mini",
+    "version": "1.0.0",
+    "homePage": "https://github.com/akari-taomini/expand"
+}

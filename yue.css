@@ -1,0 +1,73 @@
+#yue-jian {
+    box-sizing: border-box;
+    --ink: #3b3042;
+    --soft: #706579;
+    --plum: #734967;
+    --line: #e6dde5;
+    --paper: #fffcfa;
+    --tint: #f3e8ef;
+    --bg: #f9f5f6;
+    color-scheme: light;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 system-ui,sans-serif;
+    text-shadow: none;
+    text-align: left;
+    border: none;
+    border-radius: 24px;
+    width: min(96vw, 460px);
+    height: min(90dvh, 760px);
+    max-height: 94dvh;
+    padding: 18px 16px 0;
+    margin: auto;
+    overflow: hidden;
+    box-shadow: 0 14px 68px #23132d42;
+}
+#yue-jian[open] { display:flex; flex-direction:column; gap:12px }
+#yue-jian::backdrop { background: #23182f66; backdrop-filter: blur(4px) }
+#yue-jian * { box-sizing:border-box; min-width:0; overflow-wrap:anywhere; text-shadow:none }
+#yue-jian :is(button, input) { font:inherit; color:inherit; margin:0; background:var(--paper); border:1px solid var(--line); box-shadow:none; padding:8px 11px; border-radius:12px; min-height:40px; width:auto; }
+#yue-jian button { cursor:pointer; font-size:14px; flex-shrink:0; max-width:100% }
+#yue-jian button:active { transform:scale(.98) }
+#yue-jian button:disabled { opacity:.6 }
+#yue-jian button.y-on, #yue-jian button.y-main { background:var(--plum); color:var(--paper); border-color:transparent; font-weight:600 }
+#yue-jian .y-main { flex:1 0 auto }
+#yue-jian .y-body > .y-main { flex:0 0 auto }
+#yue-jian :is(input,button,summary):focus-visible { outline:2px solid var(--plum); outline-offset:1px }
+#yue-jian input:not([type=checkbox]) { width:100%; font-size:16px }
+#yue-jian input[type=checkbox] { min-height:0; width:19px; height:19px; accent-color:var(--plum); appearance:auto }
+#yue-jian .y-field { flex:1; display:grid; gap:5px; font-size:13px; color:var(--soft) }
+#yue-jian .y-field input { color:var(--ink) }
+#yue-jian .y-toggle { display:flex; gap:9px; align-items:center; cursor:pointer; min-height:36px }
+#yue-jian .y-brand { font:600 23px/1.4 serif; letter-spacing:.12em; color:var(--plum) }
+#yue-jian .y-brand i { font-size:17px }
+#yue-jian .y-back { align-self:flex-start }
+#yue-jian :is(.y-line,nav,.y-scroll) { display:flex; flex-direction:row; align-items:center; gap:7px; justify-content:space-between }
+#yue-jian .y-line { flex-wrap:wrap }
+#yue-jian nav { flex-wrap:nowrap; border-bottom:1px solid var(--line); padding-bottom:10px; gap:2px }
+#yue-jian nav button { flex:1; border:none; padding:7px 1px; background:none }
+#yue-jian .y-scroll { overflow-x:auto; justify-content:flex-start; padding-bottom:2px }
+#yue-jian .y-scroll button { max-width:70%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#yue-jian .y-body { display:flex; flex-direction:column; overflow-y:auto; overscroll-behavior:contain; gap:12px; padding:1px 2px max(18px,env(safe-area-inset-bottom)); flex:1; scrollbar-width:thin }
+#yue-jian .y-body > * { flex-shrink:0 }
+#yue-jian :is(.y-card,.y-hero) { display:flex; flex-direction:column; gap:12px; border:1px solid var(--line); padding:15px; background:var(--paper); border-radius:18px; margin:0 }
+#yue-jian .y-hero { background:linear-gradient(120deg,var(--tint),var(--paper)); gap:10px }
+#yue-jian h2 { font:600 21px/1.45 system-ui,sans-serif; margin:0; color:var(--ink) }
+#yue-jian :is(p,small) { color:var(--soft); font-size:13px; line-height:1.65; margin:0 }
+#yue-jian .y-fill { flex:1 }
+#yue-jian progress { width:100%; height:6px; border:none; background:var(--line); border-radius:8px; overflow:hidden; accent-color:var(--plum) }
+#yue-jian progress::-webkit-progress-bar { background:var(--line) }
+#yue-jian progress::-webkit-progress-value { background:var(--plum); border-radius:8px }
+#yue-jian summary { cursor:pointer; padding:6px 0 }
+#yue-jian details > * { margin:8px 0 }
+#yue-settings { width:100% }
+#yue-wand { width:100%; color:inherit; font:inherit; text-align:left; border:none; background:none; cursor:pointer }
+@media(max-width:520px) {
+    #yue-jian { width:100vw; max-width:100vw; margin:auto 0 0; border-radius:22px 22px 0 0; height:89dvh; padding:14px 12px 0 }
+}
+@media(prefers-color-scheme:dark) {
+    #yue-jian { --ink:#f4eaf1; --soft:#c4b4c3; --plum:#ebbbd6; --line:#493949; --paper:#2b2330; --tint:#462d42; --bg:#211b25; color-scheme:dark }
+}
+#yue-jian .y-options { display:flex; flex-wrap:wrap; gap:6px; max-height:255px; overflow:auto; padding:3px }
+#yue-jian .y-options > input { flex:1 0 100% }
+#yue-jian .y-options > .y-options { max-height:200px; width:100% }
