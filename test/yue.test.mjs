@@ -93,3 +93,33 @@ test('Discovery skips removed NPCs, merges names and permits explicit fantasy se
     assert.deepEqual(extract(reply,people,{messages,ignored:['阿绫']}).map(x=>x.patch.name),['阿梨','阿风']);
     assert.deepEqual(extract(reply,people,{messages,discover:false}),[]);
 });
+
+import { normalizeConfig, requestJudge } from '../yue-api.mjs';
+import { snapshot, unpack } from '../yue-bridge.mjs';
+test('An independent request needs explicit credentials and never retries', async t => {
+    const config = {url:'https://example.invalid/v1/chat/completions', model:'judge', key:'test-only-key'};
+    assert.equal(normalizeConfig(config).url, 'https://example.invalid/v1');
+    assert.throws(()=>normalizeConfig({...config,url:'https://example.invalid?key=test'}));
+    const post = t.mock.method(globalThis, 'fetch', async (path, opts) => {
+        const body = JSON.parse(opts.body);
+        assert.equal(path,'/api/backends/chat-completions/generate');
+        assert.equal(body.chat_completion_source,'custom');
+        assert.equal(body.model,'judge');
+        assert.equal(body.secret_id,'tao-yue-independent');
+        assert.equal(JSON.parse(body.custom_include_headers).Authorization,'Bearer test-only-key');
+        return new Response('',{status:429});
+    });
+    await assert.rejects(requestJudge({...config,key:''},'data'),/密钥/);
+    assert.equal(post.mock.callCount(),0);
+    await assert.rejects(requestJudge(config,'data'),/429/);
+    assert.equal(post.mock.callCount(),1);
+});
+test('Detached catalog retains resolved traits and prompt selections without source modules', () => {
+    const d=adapt({entries:[{id:'a',name:'A',intro:'条目',aliases:['甲'],rows:[{key:'preg_in',min:8,max:10}]}],
+        prompts:[{id:'period_reaction',name:'参考',text:'文本'}]});
+    const restored=unpack(JSON.parse(JSON.stringify(snapshot(d))));
+    assert.equal(restored.describe(restored.catalog[0]).due,9);
+    assert.equal(restored.catalog[0].aliases[0],'甲');
+    assert.equal(restored.patches[0].text,'文本');
+    assert.throws(()=>unpack({format:'other'}));
+});

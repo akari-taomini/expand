@@ -68,3 +68,56 @@ export function extras(s, people, patches) {
     }
     return out.length ? '\n' + out.join('\n') : '';
 }
+
+// Store a detached snapshot in the current account's files directory, never in chat metadata.
+export function snapshot(data) {
+    const entries = data.catalog.map(e => ({
+        name:e.name, aliases:e.aliases || [], ...data.describe(e),
+        intro:e.intro || '', physio:e.physio || '', repro:e.repro || '', extra:e.extra || '',
+    }));
+    return { format:'yue-resources-v1', source:'Bodycord · soduiz', entries, patches:data.patches };
+}
+export function unpack(pack) {
+    if (pack?.format !== 'yue-resources-v1' || !Array.isArray(pack.entries) || !pack.entries.length ||
+        !Array.isArray(pack.patches) || !pack.patches.length ||
+        !pack.entries.every(x => typeof x?.name === 'string' && x.species === x.name && Array.isArray(x.aliases) && x.aliases.every(v=>typeof v==='string')) ||
+        !pack.patches.every(x => typeof x?.id === 'string' && typeof x?.name === 'string' && typeof x?.text === 'string'))
+        throw Error('资料格式不正确，请使用月笺导出的 JSON。');
+    return {
+        catalog:pack.entries, patches:pack.patches,
+        describe:({species, traits, length, ovulation, duration, due}) => ({
+            species, traits: String(traits || '').slice(0,420),
+            ...(Number.isInteger(length) && length>=7 && length<=730 && Number.isInteger(ovulation) &&
+                ovulation>=3 && ovulation<=length-2 && duration>0 && duration<ovulation-1 ? {length,ovulation,duration} : {}),
+            ...(Number.isInteger(due) && due>=1 && due<=2000 ? {due} : {}),
+        }),
+    };
+}
+function archiveUrl(path) {
+    const url = new URL(path, location.origin);
+    if (url.origin !== location.origin || !/\/files\/yue-[a-z0-9-]+\.txt$/i.test(url.pathname))
+        throw Error('酒馆返回的文件位置异常。');
+    return url.href;
+}
+export async function readArchive(path) {
+    const r = await fetch(archiveUrl(path), { cache:'no-store', redirect:'error' });
+    if (!r.ok) throw Error('无法读取月笺资料，请重新迁移或导入备份。');
+    const pack = await r.json();
+    unpack(pack);
+    return pack;
+}
+export async function saveArchive(pack, headers, id) {
+    unpack(pack);
+    const text = JSON.stringify(pack);
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (let i=0;i<bytes.length;i+=16384) binary += String.fromCharCode(...bytes.subarray(i,i+16384));
+    const r = await fetch('/api/files/upload', {
+        method:'POST', headers, body:JSON.stringify({name:'yue-' + id + '.txt', data:btoa(binary)}),
+    });
+    if (!r.ok) throw Error('资料保存失败，请先保留 Bodycord。');
+    const {path} = await r.json();
+    const verified = await readArchive(path);
+    if (JSON.stringify(verified) !== text) throw Error('资料校验失败，请先保留 Bodycord。');
+    return path;
+}

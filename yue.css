@@ -74,3 +74,26 @@
 #yue-jian select { font:inherit; color:var(--ink); height:42px; background:var(--paper); width:100%; padding:6px 10px; border:1px solid var(--line); border-radius:12px }
 #yue-jian .y-cycle-fields:not([hidden]) { display:grid; gap:12px }
 #yue-jian .y-cycle-fields[hidden] { display:none }
+#yue-handle {
+    position:fixed; z-index:2000; box-sizing:border-box; width:40px; height:42px;
+    border-radius:21px 0 0 21px; border:1px solid #f3dce57a;
+    padding:0 7px 2px 0; background:#5c3e59cb; color:#fff1dc; font:25px/1 serif;
+    box-shadow:0 2px 10px #38243324; backdrop-filter:blur(6px); cursor:pointer;
+    touch-action:none; user-select:none; -webkit-user-select:none;
+}
+#yue-handle.y-left { border-radius:0 21px 21px 0; padding:0 0 2px 7px }
+#yue-handle[hidden], #yue-jian [hidden] { display:none!important }
+#chat .yue-strip {
+    margin:1em .2em .5em; padding:.15em 0; background:transparent; text-align:start;
+    line-height:1.7; letter-spacing:.025em; overflow-wrap:anywhere; clear:both;
+}
+#chat .yue-strip .yue-head { display:flex; align-items:center; gap:.85em; font-size:.83em; opacity:.88 }
+#chat .yue-strip .yue-head i { flex:1; height:1px; background:linear-gradient(to right,currentColor,transparent 55%,currentColor); opacity:.25 }
+#chat .yue-strip button { display:inline-block; background:transparent; color:inherit; font:inherit; border:none; padding:.35em 0; box-shadow:none; cursor:pointer; letter-spacing:.06em }
+#chat .yue-strip .yue-summary { margin:.13em 0; font-size:.94em }
+#chat .yue-strip .yue-change { font-size:.85em; opacity:.76 }
+#chat .yue-strip details { background:transparent; border:0; padding:0; margin:.24em 0; color:inherit; font-size:.86em; box-shadow:none }
+#chat .yue-strip details details { font-size:1em; padding-inline-start:.75em }
+#chat .yue-strip summary { cursor:pointer; color:inherit; width:fit-content; font:inherit; opacity:.8; padding:.2em 0 }
+#chat .yue-strip pre, #yue-jian .y-raw pre { background:transparent; color:inherit; font:inherit; white-space:pre-wrap; word-break:break-word; max-height:35dvh; overflow:auto; padding:.45em 0; margin:0 }
+#yue-jian .y-raw { font-size:13px }

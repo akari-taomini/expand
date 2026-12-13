@@ -1,4 +1,5 @@
-import { localData, extras } from './yue-bridge.mjs';
+import { normalizeConfig, requestJudge } from './yue-api.mjs';
+import { localData, extras, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
 import { newId, defaults, phase, status, rate, replay, rowFor, promptFor, extract, storyPrompt } from './yue-engine.mjs';
 
@@ -45,9 +46,11 @@ function inject() {
     const b = book(), s = b?.inject && read(b);
     ctx().setExtensionPrompt(KEY, s ? storyPrompt(s, targets(s)) + extras(s, targets(s), b.patches) : '', 1, 1, false, 0);
 }
+let activeRequest;
 let generation = 0, revision = 0, busy = false, timer, tab = 'home', who, notice = '';
 function persist() {
     revision++;
+    refreshBars();
     inject();
     Promise.resolve(ctx().saveMetadata()).catch(() => tell('聊天保存失败，请检查酒馆连接。', 'error'));
 }
@@ -97,8 +100,14 @@ async function judge(at, auto = false) {
     if (busy) { if (!auto) tell('正在推演，请稍候。'); return; }
     reconcile();
     const b = book();
-    if (auto && !b?.auto) return;
+    if (auto && !automatic(b)) return;
+    const config = getApi();
+    if (!config) {
+        if (!auto) { tell('请先配置独立推演接口。'); go('settings'); }
+        return;
+    }
     const hash = fingerprint(c, at);
+    if (auto && lastError?.at === at && lastError.hash === hash) return;
     if (b?.rows.some(r => r.source?.at === at)) {
         if (!auto) tell('这楼已经记过了。要重算可先在记录里撤回。');
         return;
@@ -110,14 +119,16 @@ async function judge(at, auto = false) {
         if (!x.is_system) messages.unshift({ name: x.name, text: x.mes.slice(-10000) });
     }
     const guard = generation, rev = revision;
-    busy = true;
+    busy = true; inFlight = at; lastError = null;
+    const request = new AbortController();
+    activeRequest = request;
+    const timeout = setTimeout(() => request.abort(), 100000);
+    let raw = '';
+    refreshBars();
     notice = '正在读取楼层 #' + at + '…';
     redraw();
     try {
-        const raw = await c.generateRaw({
-            prompt: promptFor(s, people, messages, b?.discover !== false), trimNames: false,
-            systemPrompt: '你是剧情事件提取器，只返回合法 JSON。'
-        });
+        raw = await requestJudge(config, promptFor(s, people, messages, b?.discover !== false), c.getRequestHeaders(), request.signal);
         if (guard !== generation || key !== owner() || person !== uid()) return;
         if (rev !== revision || !ctx().chat[at] || hash !== fingerprint(ctx(), at)) {
             notice = '推演时档案或原文有变化，已丢弃旧结果。';
@@ -125,25 +136,39 @@ async function judge(at, auto = false) {
             return;
         }
         const events = extract(raw, people, { messages, discover: b?.discover, ignored: b?.ignored });
-        add(events, { at, hash });
+        const source = { at, hash, raw: raw.slice(0, 24000) + (raw.length > 24000 ? '…（已截断）' : '') };
+        const row = rowFor(s, events, source);
+        const archive = book(true);
+        ensureUser(archive);
+        archive.rows.push(row);
+        const next = read(archive);
+        const me = next.people[person];
+        source.summary = [me.name, me.cycle || me.pregnancy !== null ? status(me) : me.species,
+            me.risk ? '累计 ' + me.risk + '%' : '', me.zones.length ? '敏感带 ' + me.zones.length + ' 处' : ''].filter(Boolean).join(' · ');
+        persist();
         notice = '#' + at + ' · ' + (read().log.at(-1).notes.join(' / ') || '本轮没有变化');
-        if (!auto && !sheet.open) tell(notice);
+        if (!auto && !sheet.open && archive.bars === false) tell('推演已完成。');
     } catch (err) {
         if (guard === generation) {
-            notice = '推演失败 · ' + (err.message || '请检查当前模型').slice(0, 100);
+            notice = '推演失败 · ' + (err.message || '请检查独立接口').slice(0, 100);
+            lastError = {at,hash,message:notice,raw:raw.slice(0,24000)};
             tell(notice, 'error');
         }
     } finally {
-        if (guard === generation) { busy = false; redraw(); }
+        clearTimeout(timeout);
+        if (guard === generation) {
+            activeRequest = null; busy = false; inFlight = undefined; refreshBars(); redraw();
+        }
     }
 }
 const pending = new Set();
 function queue(at) {
+    if (!Number.isInteger(at) || at === inFlight) return;
     pending.add(at);
     const guard = generation;
     clearTimeout(timer);
     const run = () => {
-        if (guard !== generation || !book()?.auto) { pending.clear(); return; }
+        if (guard !== generation || !automatic()) { pending.clear(); return; }
         if (busy || (ctx().streamingProcessor && !ctx().streamingProcessor.isFinished)) {
             timer = setTimeout(run, 600);
             return;
@@ -160,10 +185,11 @@ function queue(at) {
     timer = setTimeout(run, 700);
 }
 function reset() {
+    activeRequest?.abort(); activeRequest = null; inFlight = lastError = undefined;
     generation++; pending.clear(); busy = false; clearTimeout(timer); notice = '';
     sheet.close();
     sheet.replaceChildren();
-    reconcile(); inject(); mount();
+    reconcile(); inject(); mount(); refreshBars(); positionHandle();
 }
 
 const sheet = document.createElement('dialog');
@@ -221,12 +247,12 @@ function saveAndGo(events, next = 'home') {
 }
 function picker(input, apply) {
     const results = el('div', 'y-options');
-    const host = el('details', '', el('summary', '', '从本机 Bodycord 图鉴选择'), results);
+    const host = el('details', '', el('summary', '', '从种族图鉴选择'), results);
     host.ontoggle = async () => {
         if (!host.open || results.children.length) return;
         results.replaceChildren(txt('正在读取本机图鉴…'));
         try {
-            const data = await localData(ctx().extensionSettings.bodycord);
+            const data = await getData();
             const q = Object.assign(el('input'), { type: 'search', placeholder: '搜索 ' + data.catalog.length + ' 个种族或别名' });
             const list = el('div', 'y-options');
             function search() {
@@ -267,9 +293,9 @@ function patchesPicker(root, selected) {
         }
     };
     renderOptions([...selected.values()]);
-    root.append(btn('读取本机 Bodycord 提示词', async () => {
+    root.append(btn('选择正文提示词', async () => {
         try {
-            const { patches } = await localData(ctx().extensionSettings.bodycord);
+            const { patches } = await getData();
             for (const p of patches) if (selected.has(p.id)) selected.set(p.id, p);
             renderOptions(patches);
         } catch (e) { tell(e.message, 'error'); }
@@ -338,11 +364,11 @@ function home(body, s, b) {
     }
     if (p.last) hero.append(txt(p.last));
     const clock = btn(s.date || '剧情第 ' + s.elapsed + ' 天', () => go('clock'));
-    const action = btn(busy ? '推演中…' : '推演最新一楼', () => judge(ctx().chat.length - 1), 'y-main');
+    const action = btn(busy ? '推演中…' : getApi() ? '推演最新一楼' : '配置独立接口', () => getApi() ? judge(ctx().chat.length - 1) : go('settings'), 'y-main');
     action.disabled = busy;
     body.append(line(clock, btn('推进时间', () => go('clock'))), tabs, hero,
         line(action, btn('手动记录', () => go('manual'))),
-        txt(notice || (b?.auto ? '自动推演已开 · 每次新回复后读取本轮剧情' : '手动推演 · 每次调用当前模型一次')),
+        txt(notice || (automatic(b) && getApi() ? '自动推演已开 · 每次新回复后读取本轮剧情' : '手动推演 · 仅使用月笺独立接口')),
         card(line(title('敏感带'), btn('＋ 记录', () => go('zone'))),
             ...p.zones.map(z => line(el('div', 'y-fill', title(z.area + ' · ' + z.level + '/5'), txt([z.note, z.when].filter(Boolean).join(' · '))),
                 btn('编辑', () => zonePage(body, z)))),
@@ -489,6 +515,7 @@ function logs(body, s) {
     for (const { row, notes, when } of rows.slice(0, 80)) {
         const item = card(line(title(row.source ? '推演 · #' + row.source.at : '手记'), el('small', '', when)),
             ...notes.map(txt));
+        if (row.source?.raw) item.append(rawDetails(row.source.raw));
         if (!notes.length) item.append(txt('没有变化'));
         if (row === rows[0].row) item.append(btn('撤回这条', () => {
             const b = book();
@@ -498,14 +525,226 @@ function logs(body, s) {
         body.append(item);
     }
 }
+function automatic(b = book()) { return b?.auto === true && b?.judgeVersion === 2; }
+function storageKey() { return 'yue-api-' + prefs().clientId; }
+function getApi() {
+    if (!prefs().clientId) return null;
+    try {
+        const k = storageKey();
+        return normalizeConfig(JSON.parse(sessionStorage.getItem(k) || localStorage.getItem(k) || 'null'));
+    } catch { return null; }
+}
+function clearApi() {
+    sessionStorage.removeItem(storageKey());
+    localStorage.removeItem(storageKey());
+    activeRequest?.abort();
+    refreshBars();
+    clearTimeout(timer);
+    pending.clear();
+}
+function apiPage() {
+    const old = getApi();
+    const url = input(old?.url || '', 'https://…/v1', 500);
+    const model = input(old?.model || '', '接口提供的模型名', 180);
+    const key = input('', old ? '已保存 · 不换地址可留空' : '独立接口密钥', 4096);
+    key.type = 'password'; key.autocomplete = 'new-password';
+    for (const i of [url, model, key]) {
+        i.autocapitalize = 'off'; i.spellcheck = false;
+    }
+    const remember = check(!!old && !!localStorage.getItem(storageKey()));
+    const info = txt(old ? '当前推演模型 · ' + old.model : '未配置，只能手动填记录。');
+    const box = form('保存独立接口', () => {
+        try {
+            const config = normalizeConfig({ url:url.value, model:model.value,
+                key:key.value || (url.value.trim() === old?.url ? old.key : '') });
+            prefs().clientId ??= newId();
+            clearApi();
+            (remember.checked ? localStorage : sessionStorage).setItem(storageKey(), JSON.stringify(config));
+            ctx().saveSettingsDebounced();
+            refreshBars();
+            notice = '独立接口已保存。';
+            tell(notice, 'success'); go('settings');
+        } catch(e) { info.textContent = e.message; }
+    }, title('独立推演接口'), info,
+    txt('用 OpenAI 兼容接口。保存不发请求，失败不重试，不调用正文连接。'),
+    field('接口地址',url),
+    btn('填入 Gemini 兼容地址', () => { url.value = 'https://generativelanguage.googleapis.com/v1beta/openai'; key.value = ''; }),
+    field('模型名',model), field('API Key',key), toggle(remember,'在这个浏览器记住密钥'),
+    txt('默认只在当前标签页使用。记住后保存在本浏览器，本站脚本可读取。不会写进聊天或资料包。'),
+    old ? btn('清除独立接口', () => { clearApi(); go('settings'); }) : null);
+    return box;
+}
+let cachePath, cachePack;
+async function getData() {
+    const path = prefs().archive;
+    if (!path) return localData(ctx().extensionSettings.bodycord);
+    if (cachePath !== path) { cachePack = await readArchive(path); cachePath = path; }
+    return unpack(cachePack);
+}
+function archivePage() {
+    const info = txt(prefs().archive ? '正在核对独立资料…' : '可从本机迁移，或导入一份月笺资料包。');
+    const report = data => {
+        info.textContent = '已独立保存 · ' + data.catalog.length + ' 个种族 · ' + data.patches.length + ' 条提示词。可以卸载 Bodycord。';
+    };
+    const file = Object.assign(el('input'), {type:'file',accept:'.json,application/json',hidden:true});
+    const copy = btn('一键迁移 Bodycord', () => transfer(async () => snapshot(await localData(ctx().extensionSettings.bodycord))));
+    const restore = btn('导入资料包', () => file.click());
+    const backup = btn('导出备份', async () => {
+        try {
+            const pack = await readArchive(prefs().archive);
+            const a = el('a');
+            a.download = 'YueJian-Resources.json';
+            a.href = URL.createObjectURL(new Blob([JSON.stringify(pack)], {type:'application/json'}));
+            a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+        } catch { info.textContent = '导出失败，请检查酒馆连接。'; }
+    });
+    backup.hidden = !prefs().archive;
+    async function transfer(load) {
+        if (prefs().archive && !confirm('切换到这份资料？原资料文件会留在酒馆。')) return;
+        copy.disabled = restore.disabled = true;
+        info.textContent = '正在保存并回读校验…';
+        try {
+            const pack = await load();
+            const path = await saveArchive(pack, ctx().getRequestHeaders(), newId());
+            prefs().archive = path; cachePath = path; cachePack = pack;
+            ctx().saveSettingsDebounced(); backup.hidden = false;
+            report(unpack(pack));
+        } catch (e) { info.textContent = '迁移没有完成。' + e.message; }
+        finally { copy.disabled = restore.disabled = false; file.value = ''; }
+    }
+    file.onchange = () => {
+        const chosen = file.files[0];
+        if (chosen && chosen.size <= 16000000) transfer(async () => JSON.parse(await chosen.text()));
+        else info.textContent = '请选择小于 16 MB 的月笺资料包。';
+    };
+    if (prefs().archive) getData().then(report).catch(() => {info.textContent = '资料无法读取，请导入备份或重新迁移。';});
+    return card(title('独立图鉴与提示词'), info, copy, line(restore,backup), file,
+        txt('只迁移可用种族和兼容文案。原插件的历史存档、接口密钥与插画不在其中。卸载前请备份需要的旧存档。'));
+}
+function installHandle() {
+    let grab;
+    const h = btn('', () => {
+        if (grab?.moved) { grab = null; return; }
+        go('home', uid());
+    });
+    h.id = 'yue-handle'; h.title = '月笺 · 拖动可贴边';
+    h.setAttribute('aria-label', '打开月笺');
+    h.append(el('span', '', '☾'));
+    document.body.append(h);
+    function place() {
+        const d = prefs().dock || {};
+        h.hidden = !!d.hidden;
+        h.style.top = Math.min(innerHeight - 60, Math.max(32, (d.y ?? .53) * innerHeight)) + 'px';
+        h.style.left = d.left ? '-9px' : (innerWidth - 31) + 'px';
+        h.classList.toggle('y-left', !!d.left);
+    }
+    h.onpointerdown = e => {
+        if (!e.isPrimary || e.button !== 0) return;
+        grab = { x:e.clientX,y:e.clientY, id:e.pointerId };
+        h.setPointerCapture(e.pointerId);
+    };
+    h.onpointermove = e => {
+        if (grab?.id !== e.pointerId || Math.hypot(e.clientX-grab.x, e.clientY-grab.y)<5) return;
+        grab.moved = true;
+        h.style.top = Math.min(innerHeight - 52, Math.max(20,e.clientY - 20)) + 'px';
+        h.style.left = (e.clientX - 20) + 'px';
+    };
+    h.onpointerup = e => {
+        if (grab?.id !== e.pointerId || !grab.moved) return;
+        prefs().dock = {left:e.clientX<innerWidth/2, y:parseFloat(h.style.top)/innerHeight};
+        ctx().saveSettingsDebounced(); place();
+        const ended = grab;
+        setTimeout(() => { if (grab === ended) grab = null; }, 400);
+    };
+    h.onpointercancel = () => { grab = null; place(); };
+    window.addEventListener('resize', place);
+    place();
+    return place;
+}
+
+function rawDetails(t) {
+    return el('details','y-raw',el('summary','','查看原始输出'),el('pre','',t));
+}
+let statusFrame, lastError, inFlight;
+function refreshBars() {
+    cancelAnimationFrame(statusFrame);
+    statusFrame = requestAnimationFrame(drawBars);
+}
+function drawBars() {
+    const chat = document.querySelector('#chat');
+    if (!chat) return;
+    const b = book(), c = ctx();
+    const history = new Map();
+    if (b && b.bars !== false) {
+        for (const item of read(b).log) if (item.row.source) history.set(item.row.source.at,item);
+    }
+    const end = c.chat.length - 1, configured = !!getApi();
+    for (const mes of chat.querySelectorAll('.mes[mesid]')) {
+        const at = Number(mes.getAttribute('mesid')), message = c.chat[at];
+        const text = mes.querySelector('.mes_text');
+        const prev = mes.querySelector('.yue-strip');
+        const item = history.get(at), latest = at === end, running = inFlight === at;
+        if (!owner(c) || !text || !message || message.is_user || message.is_system ||
+            b?.bars === false || (!item && !latest && !running)) { prev?.remove(); continue; }
+        const error = lastError?.at === at && lastError.hash === fingerprint(c,at) ? lastError : null;
+        const key = JSON.stringify([generation,revision,at,latest,running,error?.message,configured]);
+        if (prev?.dataset.token === key) continue;
+        const box = el('div','yue-strip');
+        box.dataset.token = key;
+        const style = getComputedStyle(text);
+        box.style.fontFamily = style.fontFamily;
+        box.style.fontSize = style.fontSize;
+        box.style.color = style.color;
+        const head = el('div','yue-head',btn('☾  月笺',()=>go('home',uid())),el('i'));
+        box.append(head);
+        if (item) {
+            const state = item.row.source.summary || '';
+            head.append(el('span','',item.when));
+            if (state) box.append(el('div','yue-summary',state));
+            const changes = item.notes.filter(n => !n.includes('相关人物 ·'));
+            const line = changes.slice(0,2).join('　·　') || '本轮无变化';
+            box.append(el('div','yue-change',line));
+            const detail = el('details','',el('summary','','推演明细'));
+            detail.append(...changes.map(x=>el('div','',x)));
+            const hidden = item.notes.filter(n => n.includes('相关人物 ·'));
+            if (hidden.length) detail.append(el('details','',el('summary','','查看亲缘线索'),...hidden.map(x=>el('div','',x))));
+            if (item.row.source.raw) detail.append(rawDetails(item.row.source.raw));
+            box.append(detail);
+        } else if (running) head.append(el('span','','推演中…'));
+        else {
+            head.append(btn(getApi() ? '手动推演' : '配置独立接口', () => getApi() ? judge(at) : go('settings')));
+            if (error) {
+                box.append(el('div','yue-change',error.message));
+                if (error.raw) box.append(rawDetails(error.raw));
+            }
+        }
+        if (prev) {
+            const expanded = [...prev.querySelectorAll('details')].map(d=>d.open);
+            box.querySelectorAll('details').forEach((d,i)=>{ d.open = !!expanded[i]; });
+            prev.replaceWith(box);
+        } else text.after(box);
+    }
+}
+
 function settingsPage(body, b) {
+    const handle = check(!prefs().dock?.hidden);
+    handle.onchange = () => {
+        prefs().dock = {...prefs().dock, hidden: !handle.checked};
+        ctx().saveSettingsDebounced(); positionHandle();
+    };
+    const showBars = check(b?.bars !== false);
+    const api = apiPage();
+    if (!getApi()) body.append(api);
     const selected = new Map((b?.patches || []).map(m => [m.id,m]));
     const patches = el('div');
     patchesPicker(patches, selected);
     const discover = check(b?.discover !== false);
-    const auto = check(!!b?.auto), feedback = check(b?.inject ?? true);
+    const auto = check(automatic(b)), feedback = check(b?.inject ?? true);
     body.append(form('保存本聊天设置', () => {
+        if (auto.checked && !getApi()) return tell('请先保存独立接口，正文连接不会用于推演。');
         const x = book(true);
+        x.bars = showBars.checked;
+        x.judgeVersion = 2;
         x.patches = [...selected.values()];
         x.auto = auto.checked;
         x.discover = discover.checked;
@@ -514,12 +753,14 @@ function settingsPage(body, b) {
         ensureUser(x);
         persist(); notice = ''; go('home', uid());
     }, toggle(auto, '每次角色回复后自动推演'),
-    txt('每轮额外调用一次酒馆当前模型。只读本轮对话和跟踪名单，不用另填密钥。关闭后仍能手动推演。'),
+    txt('默认手动。开启后每次新回复只请求一次独立接口，读取本轮对话和跟踪名单。'),
+    toggle(showBars, '回复下显示透明状态栏'), toggle(handle,'显示贴边月牙（全局）'),
     toggle(discover, '推演时自动新增 NPC'),
     txt('只为有名字、明确出场的女性或明确可孕者建档。没说周期日时，随机从第 6 至 28 天起算，可手动校准。删除后不会自动加回。'),
     toggle(feedback, '让正文跟随身体状态'),
     txt('从建档起，把种族、阶段和敏感部位发给写正文的模型。只发送手动公开的亲缘，不发概率或私人备注。'), patches),
-    txt('种族默认人类，支持自定义。不同种族的周期参数可在个人档案里单独调整。'));
+    archivePage());
+    if (getApi()) body.append(api);
 }
 const navigation = { home: '当前', npc: 'NPC', kids: '孩子', log: '记录', settings: '设置' };
 function render() {
@@ -531,6 +772,7 @@ function render() {
         : btn('‹ 返回', () => owner() ? go(['child', 'birth'].includes(tab) ? 'kids' : 'home') : sheet.close(), 'y-back');
     sheet.replaceChildren(head, bar, body);
     if (tab === 'bind') return bindPage(body);
+    if (tab === 'settings' && (!owner() || !user_avatar)) { body.append(apiPage(),archivePage()); return; }
     if (!owner() || !user_avatar) return body.append(txt('请先选择人设，打开一段聊天。'));
     switch (tab) {
         case 'home': home(body, s, b); break;
@@ -571,6 +813,7 @@ function mount() {
         box.append(button);
     }
 }
+const positionHandle = installHandle();
 const on = (key, fn) => {
     const event = ctx().eventTypes[key];
     if (event) ctx().eventSource.on(event, fn);
@@ -589,12 +832,15 @@ on('CHAT_RENAMED', ({oldFileName, newFileName}) => {
     }
 });
 for (const ev of ['MESSAGE_DELETED', 'MESSAGE_EDITED', 'MESSAGE_SWIPE_DELETED', 'MESSAGE_UPDATED']) on(ev, () => {
-    reconcile(); redraw();
+    reconcile(); redraw(); refreshBars();
 });
 for (const ev of ['MESSAGE_RECEIVED', 'MESSAGE_SWIPED']) on(ev, (i, type) => {
+    refreshBars();
     if (type === 'first_message' || !book()) return;
-    reconcile(); redraw();
-    if (book()?.auto) queue(Number(i));
+    reconcile(); redraw(); refreshBars();
+    if (automatic() && getApi()) queue(Number(i));
 });
+for (const ev of ['CHARACTER_MESSAGE_RENDERED','USER_MESSAGE_RENDERED','MORE_MESSAGES_LOADED','GENERATION_ENDED']) on(ev, refreshBars);
 mount();
 inject();
+refreshBars();
