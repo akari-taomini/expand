@@ -1,4 +1,4 @@
-import { normalizeConfig, requestJudge } from './yue-api.mjs';
+import { normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
 import { localData, extras, snapshot, unpack, readArchive, saveArchive } from './yue-bridge.mjs';
 import { user_avatar } from '../../../personas.js';
 import { newId, defaults, phase, status, rate, replay, rowFor, promptFor, extract, storyPrompt } from './yue-engine.mjs';
@@ -526,53 +526,66 @@ function logs(body, s) {
     }
 }
 function automatic(b = book()) { return b?.auto === true && b?.judgeVersion === 2; }
-function storageKey() { return 'yue-api-' + prefs().clientId; }
 function getApi() {
-    if (!prefs().clientId) return null;
-    try {
-        const k = storageKey();
-        return normalizeConfig(JSON.parse(sessionStorage.getItem(k) || localStorage.getItem(k) || 'null'));
-    } catch { return null; }
+    return readConnection(prefs());
 }
-function clearApi() {
-    sessionStorage.removeItem(storageKey());
-    localStorage.removeItem(storageKey());
+function stopApi() {
     activeRequest?.abort();
     refreshBars();
     clearTimeout(timer);
     pending.clear();
 }
+let pendingSave;
+function applyApi(config) {
+    const c = ctx();
+    saveConnection(prefs(), config, () => c.saveSettingsDebounced());
+    stopApi();
+    clearTimeout(pendingSave);
+    notice = '正在保存酒馆设置…';
+    pendingSave = setTimeout(() => {
+        pendingSave = null;
+        notice = '还没收到酒馆的保存确认，请检查酒馆连接。';
+        tell(notice, 'warning');
+    }, 12000);
+    go('settings');
+}
 function apiPage() {
     const old = getApi();
     const url = input(old?.url || '', 'https://…/v1', 500);
     const model = input(old?.model || '', '接口提供的模型名', 180);
-    const key = input('', old ? '已保存 · 不换地址可留空' : '独立接口密钥', 4096);
+    const key = input('', old ? '已填写 · 不换地址可留空' : '独立接口密钥', 4096);
     key.type = 'password'; key.autocomplete = 'new-password';
     for (const i of [url, model, key]) {
         i.autocapitalize = 'off'; i.spellcheck = false;
     }
-    const remember = check(!!old && !!localStorage.getItem(storageKey()));
     const info = txt(old ? '当前推演模型 · ' + old.model : '未配置，只能手动填记录。');
-    const box = form('保存独立接口', () => {
+    // Legacy credentials stay local unless the user explicitly imports and saves.
+    const legacy = !old && prefs().clientId ? btn('带入旧版填写的配置', () => {
+        const id = 'yue-api-' + prefs().clientId;
+        for (const store of ['sessionStorage','localStorage']) {
+            try {
+                const saved = normalizeConfig(JSON.parse(window[store].getItem(id)));
+                url.value = saved.url; model.value = saved.model; key.value = saved.key;
+                info.textContent = '已带入旧配置。检查地址和模型后点保存。';
+                return;
+            } catch {}
+        }
+        info.textContent = '没找到旧版配置，请重新填写。';
+    }) : null;
+    return form('保存独立接口', () => {
         try {
-            const config = normalizeConfig({ url:url.value, model:model.value,
-                key:key.value || (url.value.trim() === old?.url ? old.key : '') });
-            prefs().clientId ??= newId();
-            clearApi();
-            (remember.checked ? localStorage : sessionStorage).setItem(storageKey(), JSON.stringify(config));
-            ctx().saveSettingsDebounced();
-            refreshBars();
-            notice = '独立接口已保存。';
-            tell(notice, 'success'); go('settings');
+            applyApi(normalizeConfig({ url:url.value, model:model.value,
+                key:key.value || (url.value.trim() === old?.url ? old.key : '') }));
         } catch(e) { info.textContent = e.message; }
-    }, title('独立推演接口'), info,
-    txt('用 OpenAI 兼容接口。保存不发请求，失败不重试，不调用正文连接。'),
+    }, title('独立推演接口'), info, legacy,
+    txt('用 OpenAI 兼容接口。保存不发推演请求，失败不重试，不调用正文连接。'),
     field('接口地址',url),
     btn('填入 Gemini 兼容地址', () => { url.value = 'https://generativelanguage.googleapis.com/v1beta/openai'; key.value = ''; }),
-    field('模型名',model), field('API Key',key), toggle(remember,'在这个浏览器记住密钥'),
-    txt('默认只在当前标签页使用。记住后保存在本浏览器，本站脚本可读取。不会写进聊天或资料包。'),
-    old ? btn('清除独立接口', () => { clearApi(); go('settings'); }) : null);
-    return box;
+    field('模型名',model), field('API Key',key),
+    txt('地址、模型和密钥保存在当前酒馆账号的扩展设置中。完整设置备份含明文密钥，请勿分享。'),
+    old ? btn('清除独立接口', () => {
+        try { applyApi(null); } catch(e) { info.textContent = e.message; }
+    }) : null);
 }
 let cachePath, cachePack;
 async function getData() {
@@ -819,6 +832,13 @@ const on = (key, fn) => {
     if (event) ctx().eventSource.on(event, fn);
 };
 on('APP_READY', reset);
+on('SETTINGS_UPDATED', () => {
+    if (!pendingSave) return;
+    clearTimeout(pendingSave);
+    pendingSave = null;
+    notice = getApi() ? '独立接口已保存到酒馆。' : '酒馆里的独立接口已清除。';
+    tell(notice, 'success');
+});
 on('PERSONA_CHANGED', reset);
 on('PERSONA_RENAMED', reset);
 on('PERSONA_DELETED', ({ avatarId }) => { delete prefs().species['u:' + avatarId]; delete prefs().profiles?.['u:' + avatarId]; delete prefs().bodies?.['u:' + avatarId]; ctx().saveSettingsDebounced(); mount(); });

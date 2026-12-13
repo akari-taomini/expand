@@ -123,3 +123,19 @@ test('Detached catalog retains resolved traits and prompt selections without sou
     assert.equal(restored.patches[0].text,'文本');
     assert.throws(()=>unpack({format:'other'}));
 });
+
+import { readConnection, saveConnection } from '../yue-api.mjs';
+test('Native extension settings survive reload without browser storage', () => {
+    const settings = {species:{hero:'人类'}};
+    const config = {url:'https://example.invalid/v1',model:'sidecar',key:'fake-test-key'};
+    let serialized;
+    saveConnection(settings,config,()=>{ serialized=JSON.stringify(settings); });
+    const reloaded = JSON.parse(serialized);
+    assert.deepEqual(readConnection(reloaded),config);
+    assert.throws(()=>saveConnection(reloaded,{...config,key:''},()=>{}));
+    assert.throws(()=>saveConnection(reloaded,{...config,model:'replacement'},()=>{throw Error();}));
+    assert.deepEqual(readConnection(reloaded),config);
+    saveConnection(reloaded,null,()=>{});
+    assert.deepEqual(reloaded,{species:{hero:'人类'}});
+    assert.equal(readConnection(reloaded),null);
+});

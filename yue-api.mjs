@@ -36,3 +36,27 @@ export async function requestJudge(config, prompt, headers, signal) {
     if (typeof answer !== 'string' || !answer.trim()) throw Error('接口没有返回正文，请检查地址、模型、额度及密钥。');
     return answer.replaceAll(key, '[已隐藏]');
 }
+
+// Keep this connection under YueJian's own extension_settings entry. Never
+// reuse the main connection or save credentials into per-chat metadata.
+export function readConnection(settings) {
+    const api = settings.api;
+    if (!api) return null;
+    try {
+        return normalizeConfig({ url:api.baseUrl, model:api.model, key:api.apiKey });
+    } catch { return null; }
+}
+export function saveConnection(settings, config, persist) {
+    const old = settings.api;
+    if (config === null) delete settings.api;
+    else {
+        const { url, model, key } = normalizeConfig(config);
+        settings.api = { baseUrl:url, model, apiKey:key };
+    }
+    try { persist(); }
+    catch {
+        if (old) settings.api = old;
+        else delete settings.api;
+        throw Error('酒馆设置暂时无法保存，原配置已保留。');
+    }
+}
