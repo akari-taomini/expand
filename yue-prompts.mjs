@@ -1,4 +1,4 @@
-import { defaultRules, promptFor, storyPrompt, STORY_RULES } from './yue-engine.mjs';
+import { nameKey, defaultRules, promptFor, storyPrompt, STORY_RULES } from './yue-engine.mjs';
 import { JUDGE_SYSTEM } from './yue-api.mjs';
 import { extraParts } from './yue-bridge.mjs';
 
@@ -92,7 +92,8 @@ export function estimate(text) {
     return Math.ceil(text.length - ascii + ascii / 3);
 }
 function selectPeople(people, scene, cfg) {
-    return people.filter(([,p],i)=>i === 0 || !cfg.sceneOnly || (p.name && scene.includes(p.name)));
+    const normalized = nameKey(scene);
+    return people.filter(([,p],i)=>i === 0 || !cfg.sceneOnly || (p.name && normalized.includes(nameKey(p.name))));
 }
 export function judgePlan(chat, at, state, all, settings, discover, manualDate = '', skip) {
     const cfg = {...PROMPT_DEFAULTS, ...settings};
