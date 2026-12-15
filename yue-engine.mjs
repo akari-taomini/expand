@@ -65,6 +65,7 @@ function advance(state, days, notes, dice, seeds) {
     }
 }
 const profileLabels = {
+    originalPanel:'原版状态栏',minor:'次要描述',row1:'生理状态',row2:'身体状况',recent:'近期记录',zones:'敏感带',d7:'泌乳状态',
     name:'姓名', species:'种族', sex:'生理性别', cycle:'周期追踪', day:'周期日',
     length:'周期长度', duration:'经期长度', ovulation:'排卵日', due:'孕期长度',
     pregnancy:'孕期', parent:'这一胎的另一方', births:'生产次数', quality:'卵子质量',
@@ -100,7 +101,7 @@ function profileSummary(e,p,created,changes) {
         p.cycle ? status(p) : '关闭周期追踪'].join(' · ');
     const details = Object.keys(changes).map(key=>{
         const label=profileLabels[key] || '档案资料';
-        if (['traits','babies','litter','implantRange','last','candidates'].includes(key)) return label+'已更新';
+        if (['originalPanel','minor','row1','row2','recent','zones','d7','traits','babies','litter','implantRange','last','candidates'].includes(key)) return label+'已更新';
         return label+' '+profileValue(key,p[key])+' → '+profileValue(key,changes[key]);
     });
     return details.length ? p.name+' · '+details.join('，') : '';
@@ -210,7 +211,7 @@ export function rowFor(state, events, source = null) {
     return { source, events: events.map(e => {
         if (e.type === 'profile') {
             ids.add(e.id);
-            if (e.patch.pregnancy && !state.people[e.id]?.pregnancy) return {...e,seed:seed()};
+            if (!e.patch.originalPanel && e.patch.pregnancy && !state.people[e.id]?.pregnancy) return {...e,seed:seed()};
         }
         if (e.type === 'birth') return { ...e, key: newId() };
         if (e.type !== 'pass' && e.type !== 'date') return e;

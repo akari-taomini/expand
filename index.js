@@ -1,3 +1,4 @@
+import { profiles, planImport, layers } from './yue-import.mjs';
 import { panelLabels, floorFields, babyLine, panelRule } from './yue-panel.mjs';
 import { contentOf, judgeInput, extraTags, judgePlan, storyPlan, PROMPT_DEFAULTS } from './yue-prompts.mjs';
 import { listModels, normalizeConfig, requestJudge, readConnection, saveConnection } from './yue-api.mjs';
@@ -391,6 +392,107 @@ function bindPage(body) {
     txt('男默认关闭，双性默认开启，可单独调整。关闭后仍能记录敏感带，也能作为孩子的另一方。'),
     txt('种族和生理设定跟随人设，进度、孩子和 NPC 按聊天分开保存。')));
 }
+function importPage(body,s) {
+    const at=owner(), me=uid(), rev=revision, people=targets(s);
+    const input=Object.assign(el('textarea'),{rows:6,spellcheck:false,placeholder:'<status_profile name="人物名">…</status_profile>'});
+    const preview=el('div','y-import');
+    body.append(title('导入 Bodycord 原版状态栏'),txt('粘贴整段，核对人物后再导入。只改本聊天，不调用模型。'),
+        field('原版状态栏',input),preview);
+    input.oninput=()=>{
+        preview.replaceChildren();
+        if (!input.value.trim()) return;
+        let items;
+        try { items=profiles(input.value); }
+        catch(e) { preview.append(txt(e.message)); return; }
+        const pick=el('select'), dest=el('select'), result=el('div');
+        items.forEach((item,i)=>pick.add(new Option((i+1)+' · '+item.name+' · '+(item.fields.进度描述||''),i)));
+        if (items.length>1) preview.append(field('识别到 '+items.length+' 份，每次导入一份',pick));
+        preview.append(field('导入到',dest),result);
+        pick.onchange=()=>{
+            const {name}=items[pick.selectedIndex];
+            const matches=people.filter(([,p])=>nameKey(p.name)===nameKey(name));
+            dest.replaceChildren(new Option('选择目标档案',''));
+            if (!matches.length) dest.add(new Option('新建 NPC · '+name,'new'));
+            for (const [id,p] of people) dest.add(new Option((id===me?'人设':'NPC')+' · '+p.name,id));
+            dest.value=matches.length>1?'':matches[0]?.[0]||'new';
+            dest.onchange();
+        };
+        dest.onchange=()=>{
+            result.replaceChildren();
+            if (!dest.value) return result.append(txt('存在同名档案，请选择。'));
+            const item=items[pick.selectedIndex], fresh=dest.value==='new';
+            const id=fresh?'n:'+newId():dest.value, p=s.people[id];
+            if (id===me && !p.cycle) return result.append(txt('本人周期已关闭，请先在「调整档案」开启追踪。'));
+            let plan;
+            try { plan=planImport(item,p,s); }
+            catch(e) { result.append(txt(e.message)); return; }
+            const {date,notes,patch}=plan;
+            const sync=check(false), different=p && nameKey(p.name)!==nameKey(item.name);
+            const save=btn('确认导入档案',()=>{
+                if (at!==owner() || rev!==revision || me!==uid()) return tell('档案已变化，请重新打开导入页。');
+                if ((different || p?.pregnancy!=null && patch.pregnancy===null) &&
+                    !confirm('将用「'+item.name+'」的状态更新「'+p.name+'」，可能替换已有孕期。确认继续？')) return;
+                const events=[];
+                if (date && sync.checked) events.push({type:'date',correct:true,date});
+                if (Object.keys(patch).length) events.push({type:'profile',id,patch});
+                if (!events.length) return tell('档案没有变化。');
+                who=id;
+                saveAndGo(events);
+            },'y-main');
+            const raw=rawDetails(item.raw);
+            raw.firstChild.textContent='核对原版状态栏';
+            result.append(card(title(item.name+' · 导入预览'),...notes.map(txt),
+                different?txt('姓名不同，将保留目标姓名「'+p.name+'」。'):null,
+                p && !p.cycle?txt('此 NPC 将开启周期追踪。'):null,
+                date && date!==s.date?toggle(sync,'将本聊天剧情日期设为 '+date+'（不推进天数）'):null,
+                txt('同时保存原文。身体描述和可识别的敏感带会更新，未识别的细节保留在原文中。'),raw,save));
+        };
+        pick.onchange();
+    };
+}
+
+function perspective(p) {
+    const box=el('details','y-edit',el('summary','','透视 · Bodycord 原版插画'));
+    box.ontoggle=()=>{
+        if (!box.open || box.children.length>1) return;
+        const pick=el('select'), view=el('div','y-layers'), msg=txt('');
+        const stages={auto:'跟随档案',empty:'基础',egg:'卵子',sperm:'精子',sperm_egg:'相遇',fertilized:'受精',implanted:'着床'};
+        for (let i=1;i<=5;i++) stages['pregnant_'+i]='孕期 · 第 '+i+' 档';
+        for (const [id,label] of Object.entries(stages)) pick.add(new Option(label,id));
+        const tier=()=>el('select','',...['空','残留','少','中','多','满'].map((t,i)=>new Option(t,['empty','residue','low','mid','many','max'][i])));
+        const base=tier(), womb=tier();
+        const draw=()=>{
+            const ids=layers(p,pick.value);
+            ids[0]='vagina_'+base.value;
+            womb.disabled=ids[1]!=='womb_empty';
+            if (!womb.disabled) ids[1]='womb_'+womb.value;
+            msg.textContent='读取本机原图中…';
+            view.replaceChildren();
+            let count=0;
+            for (const key of ids) {
+                const img=el('img');
+                img.alt='';
+                img.onload=()=>{
+                    if (view.contains(img) && ++count===ids.length)
+                        msg.textContent='当前示意 · '+stages[ids.at(-1).replace(/^womb_.*/,'empty')]+'。预览不会改动档案。';
+                };
+                img.onerror=()=>{
+                    if (!view.contains(img)) return;
+                    view.replaceChildren();
+                    msg.textContent='未能加载本机原图。请保留同一扩展目录下的 SillyTavern-Bodycord/assets/stages，原插件可停用。';
+                };
+                view.append(img);
+                img.src=new URL('../SillyTavern-Bodycord/assets/stages/'+key+'.webp',import.meta.url).href;
+            }
+        };
+        pick.onchange=base.onchange=womb.onchange=draw;
+        box.append(pick,view,msg,el('details','',el('summary','','手动预览图层'),line(field('底图',base),field('子宫',womb))),
+            txt('按月笺周期、累计概率和孕期比例示意。原版的存活时间和液量没有同步。'));
+        draw();
+    };
+    return box;
+}
+
 function home(body, s, b) {
     const list = targets(s);
     if (!list.some(([id]) => id === who)) who = uid();
@@ -432,6 +534,8 @@ function home(body, s, b) {
     body.append(line(clock, btn('推进时间', () => go('clock'))), tabs, hero,
         getApi() && !busy ? dateBox : '',
         line(action, btn('手动记录', () => go('manual'))),
+        btn('导入原版状态栏',()=>go('import')), perspective(p),
+        ...(p.originalPanel ? [el('details','y-raw',el('summary','','上次导入的原版状态栏'),el('pre','',p.originalPanel))] : []),
         el('details','y-edit',el('summary','','完整身体状态'),personPanel(p,who,{events:[]})),
         txt(notice || (automatic(b) && getApi() ? '自动推演已开 · 每次新回复后读取本轮剧情' : '手动推演 · 仅使用月笺独立接口')),
         card(line(title('敏感带'), btn('＋ 记录', () => go('zone'))),
@@ -454,7 +558,7 @@ function editor(body, s) {
     const sex = sexField(p.sex, on);
     const day = num(p.day, 1, 730), due = num(p.due, 1, 2000);
     const preg = num(p.pregnancy || 0, 0, 9999), parent = input(p.parent, '留空即待确认');
-    const rates = p.rates.slice(0, 3).map(v => num(v, 0, 100));
+    const rates = p.rates.slice(0, 3).map(v => Object.assign(num(v, 0, 100),{step:'any'}));
     const advanced = el('details', '', el('summary', '', '调整周期与概率'),
         line(field('周期天数', len), field('经期天数', dur)), line(field('排卵日', ovu), field('孕期天数', due)),
         line(field('卵子质量 · 倍率',quality),field('已生产次数',births)),
@@ -1251,6 +1355,7 @@ function render() {
     if (tab === 'settings' && (!owner() || !user_avatar)) { body.append(apiPage(),archivePage()); return; }
     if (!owner() || !user_avatar) return body.append(txt('请先选择人设，打开一段聊天。'));
     switch (tab) {
+        case 'import': importPage(body,s); break;
         case 'home': home(body, s, b); break;
         case 'npc': npcPage(body, s); break;
         case 'recover': recoverPage(body,s,b); break;

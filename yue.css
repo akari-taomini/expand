@@ -150,3 +150,8 @@
 #yue-jian .y-log-entry > summary::before { content:'▸' }
 #yue-jian .y-log-entry[open] > summary::before { content:'▾' }
 #yue-jian .y-log-entry > summary span:last-child { flex:1; color:var(--soft); font-weight:400; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#yue-jian .y-import { display:grid; gap:10px; min-width:0; grid-template-columns:minmax(0,1fr) }
+#yue-jian .y-layers { position:relative; width:100%; aspect-ratio:4/3; margin-top:10px; overflow:hidden; border-radius:14px }
+#yue-jian .y-layers:empty { display:none }
+#yue-jian .y-layers img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; margin:0 }
+#yue-jian .y-raw pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:36vh; overflow:auto }
